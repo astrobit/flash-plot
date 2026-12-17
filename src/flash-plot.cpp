@@ -1,0 +1,456 @@
+#include <cstdio>
+#include <cstdlib>
+#include <xflash.h>
+#include <dirent.h>
+#include <string>
+#include <vector>
+#include <cfloat>
+#include <utility>
+#include <cstring>
+#include <map>
+#include <sstream>
+#include <svg_plot.h>
+#include <limits>
+#include <xstdlib.h>
+#include <filesystem>
+#include <iostream>
+
+namespace fs = std::filesystem;
+
+unsigned int  Find_Variable_Idx(const XFLASH_File & cFile, const char * i_lpszVar_Name)
+{
+	unsigned int uiVariable_Idx = 0;
+	unsigned int uiLen = strlen(i_lpszVar_Name);
+
+	while (uiVariable_Idx < cFile.m_uiNum_Vars && (strncmp(cFile.m_lpszVar_Names[uiVariable_Idx],i_lpszVar_Name,uiLen) != 0 || (strncmp(cFile.m_lpszVar_Names[uiVariable_Idx],i_lpszVar_Name,uiLen) == 0 && cFile.m_lpszVar_Names[uiVariable_Idx][uiLen] != ' ' && cFile.m_lpszVar_Names[uiVariable_Idx][uiLen] != 0)))
+	{
+//		printf("%s:%s\n",cFile.m_lpszVar_Names[uiVariable_Idx],i_lpszVar_Name);
+		uiVariable_Idx++;
+	}
+	
+	return uiVariable_Idx;
+}
+
+int main(int i_iArg_Count, const char * i_lpszArg_Values[])
+{
+    int iError = 0;
+    
+    xstdlib::command_line_parse cCLO;
+    cCLO.Add_Allowed_Option("--x-axis", xstdlib::string,"");
+    cCLO.Add_Allowed_Option("--y-axis", xstdlib::string,"");
+    cCLO.Add_Allowed_Option("--x-axis-title", xstdlib::string,"");
+    cCLO.Add_Allowed_Option("--y-axis-title", xstdlib::string,"");
+    cCLO.Add_Allowed_Option("--prefix", xstdlib::string,"");
+    cCLO.Add_Allowed_Option("-p", xstdlib::string,"");
+    cCLO.Add_Allowed_Option("--svg", xstdlib::empty,"");
+    cCLO.Add_Allowed_Option("--svg-num", xstdlib::integer,"");
+    cCLO.Add_Allowed_Option("--svg-all", xstdlib::empty,"");
+    cCLO.Add_Allowed_Option("--movie", xstdlib::empty,"");
+    cCLO.Add_Allowed_Option("--movie-start", xstdlib::integer,"");
+    cCLO.Add_Allowed_Option("--movie-end", xstdlib::integer,"");
+    cCLO.Read_Command_Line(i_iArg_Count,i_lpszArg_Values);
+    bool bMovie = false;
+    bool bSVG = false;
+    int iSVG_Num = -1;
+    bool bSVG_All = false;
+    unsigned int iMovie_Num_Min = 0;
+    unsigned int iMovie_Num_Max = std::numeric_limits<unsigned int>::max();
+    std::string sFileTitle;
+    std::string sVarX;
+    std::string sVarY;
+    std::string sXTitle;
+    std::string sYTitle;
+    std::string sTempPath;
+    
+    unsigned int uiMovie_Frame_Delay = 8;
+    
+    std::error_code ec;
+    fs::path temp_dir = fs::temp_directory_path(ec);
+    if (ec) {
+        // Handle missing/invalid temp directory
+        sTempPath = std::string("/tmp");
+    }
+    else
+    {
+        sTempPath = temp_dir;
+    }
+
+    
+    if (cCLO.Key_Exists("--x-axis"))
+    {
+        sVarX = cCLO.Get_Key_Value_String("--x-axis");
+    }
+    if (cCLO.Key_Exists("--x-axis-title"))
+    {
+        sXTitle = cCLO.Get_Key_Value_String("--x-axis-title");
+    }
+    else
+    {
+        if (sVarX.empty())
+            sXTitle = std::string("Radius [cm]");
+        else
+            sXTitle = sVarX;
+    }
+    
+    if (!cCLO.Key_Exists("--y-axis"))
+    {
+        iError = 1;
+        fprintf(stderr, "No y-axis specified\n");
+    }
+    else
+        sVarY = cCLO.Get_Key_Value_String("--y-axis");
+    
+    if (cCLO.Key_Exists("--y-axis-title"))
+    {
+        sYTitle = cCLO.Get_Key_Value_String("--y-axis-title");
+    }
+    else
+        sYTitle = sVarY;
+
+    if (!cCLO.Key_Exists("--prefix") && !cCLO.Key_Exists("-p"))
+    {
+        iError = 2;
+        fprintf(stderr, "File prefix not specified\n");
+    }
+    else if (cCLO.Key_Exists("--prefix"))
+    {
+        sFileTitle = cCLO.Get_Key_Value_String("--prefix");
+    }
+    else
+        sFileTitle = cCLO.Get_Key_Value_String("-p");
+    
+    if (cCLO.Key_Exists("--svg"))
+    {
+        bSVG = true;
+        if (!cCLO.Key_Exists("--svg-num"))
+        {
+            if (!cCLO.Key_Exists("--svg-all"))
+            {
+                iError = 3;
+                fprintf(stderr, "SVG requested but file number not specified\n");
+            }
+            else
+            {
+                bSVG_All = true;
+            }
+        }
+        else
+        {
+            if (cCLO.Key_Exists("--svg-all"))
+            {
+                bSVG_All = true;
+                fprintf(stdout, "SVG all requested, but a number was also specified; generating all SVG\n");
+            }
+            else
+                iSVG_Num = cCLO.Get_Key_Value_UInt("--svg-num");
+        }
+    }
+//    printf("svg num %i\n",iSVG_Num);
+    bMovie = cCLO.Key_Exists("--movie");
+    if (bMovie)
+    {
+        if (cCLO.Key_Exists("--movie-start"))
+            iMovie_Num_Min = cCLO.Get_Key_Value_UInt("--movie-start");
+        if (cCLO.Key_Exists("--movie-end"))
+            iMovie_Num_Max = cCLO.Get_Key_Value_UInt("--movie-end");
+        if (cCLO.Key_Exists("--movie-frame-delay"))
+            uiMovie_Frame_Delay = cCLO.Get_Key_Value_UInt("--movie-frame-delay");
+    }
+    
+    if (iError != 0)
+	{
+		fprintf(stderr,"Usage: %s --prefix <prefix> --y-axis <var> [options]\n",i_lpszArg_Values[0]);
+		fprintf(stderr,
+"\tWill read all <prefix>_hdf5_chk_* checkpoint files and extract the time,\n\tposition (or <x-variable>), and <y-variable1> data.\n");
+        fprintf(stderr,"SVG(s) with plots of the data will be generated from the file(s).\n");
+        fprintf(stderr,"A movie can be made as well.\n");
+        fprintf(stderr,"\t--prefix <prefix>: the prefix of the checkpoint files no-default (required parameter).\n");
+        fprintf(stderr,"\t--x-axis <var>: The variable to use for the x-axis; default is x position.\n");
+        fprintf(stderr,"\t--y-axis <var>: The variable to use for the y-axis; no-default (required parameter).\n");
+        fprintf(stderr,"\t--movie: generate a movie.\n");
+        fprintf(stderr,"\t--movie-start <num>: # of checkpoint file to start the movie at; default 0.\n");
+        fprintf(stderr,"\t--movie-end <num>: # of checkpoint file to end the movie at; default largest #.\n");
+        fprintf(stderr,"\t--svg: generate an svg.\n");
+        fprintf(stderr,"\t--svg-num <num>: number of checkpoint file for which to generate an SVG.\n");
+        fprintf(stderr,"\t--svg-all: Generate SVG for all checkpoint files.\n");
+//		fprintf(stderr,"\tThese will be used to generate a movie showing the evolution of these over time.\n");
+
+	}
+	else
+	{
+//		const char *lpszFileTitle  = i_lpszArg_Values[1];
+//		const char *lpszVariable_X  = i_lpszArg_Values[2];
+//		const char *lpszVariable_Y  = i_lpszArg_Values[2];
+		std::stringstream sFilename;
+		sFilename << sFileTitle << "_hdf5_chk";
+		printf("filename %s\n",sFilename.str().c_str());
+//		char lpszVar_X_Fixed[5];
+//		char lpszVar_Y_Fixed[5];
+//		strcpy(lpszVar_X_Fixed,lpszVariable_X);
+/*		char *  lpCursor = lpszVar_X_Fixed;
+		unsigned int uiI = 0;
+		while (lpCursor[uiI] != 0)
+			uiI++;
+		for (; uiI < 4; uiI++)
+			lpCursor[uiI] = ' ';
+		lpCursor[4] = 0;*/
+//		char * lpCursor = lpszVar_Y_Fixed;
+//		unsigned int uiI;
+//		uiI = 0;
+//		while (lpCursor[uiI] != 0)
+//			uiI++;
+//		for (; uiI < 4; uiI++)
+//			lpCursor[uiI] = ' ';
+//		lpCursor[4] = 0;
+
+		std::vector<std::string> szRet;
+		DIR * dirList = opendir (".");
+		if (dirList)
+		{
+			dirent64 * direntInfo = readdir64(dirList);
+			while (direntInfo)
+			{
+//				printf("%s\n",direntInfo->d_name);
+				if (strstr(direntInfo->d_name,sFilename.str().c_str()) != nullptr)
+				{
+				    // preliminary mattch ; make sure this is not an SVG or CSV
+            		if (strstr(direntInfo->d_name,"svg") == nullptr && strstr(direntInfo->d_name,"csv") == nullptr && strstr(direntInfo->d_name,"mp4") == nullptr)
+    					szRet.push_back(direntInfo->d_name);
+			    }
+				direntInfo = readdir64(dirList);
+			}
+		}
+		std::map<double,std::string > szPlot_List;
+		double dX_min = DBL_MAX;
+		double dX_max = -DBL_MAX;
+		double	dY_min = DBL_MAX;
+		double	dY_max = -DBL_MAX;
+		double dT_max = -DBL_MAX;
+		// first identify x and y minima and maxima, and time maxima for all data
+		for (std::vector<std::string>::iterator cI = szRet.begin(); cI != szRet.end(); cI++)
+		{
+			XFLASH_File	cFlash_File;
+			XFLASH_Block * lpcBlock;
+//			XFLASH_Block * lpcHydBlock;
+//			XFLASH_Block * lpcHe3Block;
+			XFLASH_Block * lpcX_Block = nullptr;
+			XFLASH_Block * lpcY_Block = nullptr;
+
+//			printf("opening %s\n",(*cI).c_str());
+//printf("here\n");
+			cFlash_File.Open((*cI).c_str());
+//printf("here again\n");
+		
+			unsigned int uiX_Idx = sVarX.empty() ? std::numeric_limits<unsigned int>::max() : Find_Variable_Idx(cFlash_File,sVarX.c_str());
+//			printf("find\n");
+			unsigned int uiY_Idx = Find_Variable_Idx(cFlash_File,sVarY.c_str());
+			//printf("%i %i\n",uiX_Idx,uiY_Idx);
+//			unsigned int uiHe3_Idx = Find_Variable_Idx(cFlash_File,"he3");
+//			unsigned int uiHyd_Idx = Find_Variable_Idx(cFlash_File,"hyd");
+//			printf("loop\n");
+			for (unsigned int uiJ = 0; uiJ < cFlash_File.m_uiNum_Blocks; uiJ++)
+			{
+				int iOffset = 2 * cFlash_File.m_uiNum_Dimensions * uiJ;
+				double ddx = (cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 1] - cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0]);
+				ddx /= (double)cFlash_File.m_uiBlock_Dimensions[0];
+
+				if (cFlash_File.m_lpeBlock_Node_Type[uiJ] == FR_LEAF_NODE)
+				{
+//			printf("leaf\n");
+//					lpcHydBlock = cFlash_File.GetBlock(uiHyd_Idx,uiJ);
+//					lpcHe3Block = cFlash_File.GetBlock(uiHe3_Idx,uiJ);
+                    if (!sVarX.empty() && uiX_Idx < cFlash_File.m_uiNum_Vars)
+    					lpcX_Block = cFlash_File.GetBlock(uiX_Idx,uiJ);
+					lpcY_Block = cFlash_File.GetBlock(uiY_Idx,uiJ);
+//					if (lpcY_Block == nullptr)
+//					    printf("y fault\n");
+					for (unsigned int uiL = 0; uiL < cFlash_File.m_uiBlock_Dimensions[0]; uiL++)
+					{
+//			printf("block\n");
+                        
+						double dX = (lpcX_Block != nullptr) ? lpcX_Block->m_lpdData[uiL] : ddx * (uiL + 0.5) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0];
+					    if (dX < dX_min)
+						    dX_min = dX;
+					    if (dX > dX_max)
+						    dX_max = dX;
+					    if (lpcY_Block->m_lpdData[uiL] < dY_min)
+						    dY_min = lpcY_Block->m_lpdData[uiL];
+					    if (lpcY_Block->m_lpdData[uiL] > dY_max)
+						    dY_max = lpcY_Block->m_lpdData[uiL];
+						if (cFlash_File.m_dTime > dT_max)
+						    dT_max = cFlash_File.m_dTime;
+					}
+//					cFlash_File.ReleaseBlock(lpcHydBlock);
+//					cFlash_File.ReleaseBlock(lpcHe3Block);
+                    if (lpcX_Block != nullptr)
+           			    cFlash_File.ReleaseBlock(lpcX_Block);
+					cFlash_File.ReleaseBlock(lpcY_Block);
+				}
+			}
+		}
+//		printf("%f %f %f %f\n",dX_min,dX_max,dY_min,dY_max);
+		double dTime_Precision = std::floor(std::log10(dT_max / szRet.size()));
+		double dTime_Max_Precision = std::ceil(std::log10(dT_max));
+		
+		unsigned int uiMin_File_Process = std::numeric_limits<unsigned int>::max();
+		unsigned int uiMax_File_Process = std::numeric_limits<unsigned int>::min();
+		
+		// get the file data and produce a plot for each file
+		for (std::vector<std::string>::iterator cI = szRet.begin(); cI != szRet.end(); cI++)
+		{
+		    int nNum_Pos = sFileTitle.size() + 11;
+		    int iFileNum = std::atoi(cI->c_str() + nNum_Pos);
+//		    printf("%s %i\n",cI->c_str(), iFileNum);
+		    if ((bMovie && (iFileNum >= iMovie_Num_Min && iFileNum <= iMovie_Num_Max)) || (bSVG && (bSVG_All || iSVG_Num == iFileNum)))
+		    {
+		        if (bMovie && (iFileNum >= iMovie_Num_Min && iFileNum <= iMovie_Num_Max))
+		        {
+    		        if (iFileNum < uiMin_File_Process)
+    		            uiMin_File_Process = iFileNum;
+    		        if (iFileNum > uiMax_File_Process)
+    		            uiMax_File_Process = iFileNum;
+    		    }
+			    XFLASH_File	cFlash_File;
+			    XFLASH_Block * lpcBlock;
+    //			XFLASH_Block * lpcHydBlock;
+    //			XFLASH_Block * lpcHe3Block;
+    //			XFLASH_Block * lpcX_Block;
+			    XFLASH_Block * lpcY_Block;
+
+			    cFlash_File.Open((*cI).c_str());
+			    printf("Opened file %s. Time for file is %.1f s\n",(*cI).c_str(),cFlash_File.m_dTime);
+    //			unsigned int uiX_Idx = Find_Variable_Idx(cFlash_File,lpszVariable_X);
+			    unsigned int uiY_Idx = Find_Variable_Idx(cFlash_File,sVarY.c_str());
+    //			unsigned int uiHe3_Idx = Find_Variable_Idx(cFlash_File,"he3");
+    //			unsigned int uiHyd_Idx = Find_Variable_Idx(cFlash_File,"hyd");
+			    std::vector < svgplot::svg_pair> vData;
+			    for (unsigned int uiJ = 0; uiJ < cFlash_File.m_uiNum_Blocks; uiJ++)
+			    {
+				    int iOffset = 2 * cFlash_File.m_uiNum_Dimensions * uiJ;
+				    double ddx = (cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 1] - cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0]);
+				    ddx /= (double)cFlash_File.m_uiBlock_Dimensions[0];
+
+				    if (cFlash_File.m_lpeBlock_Node_Type[uiJ] == FR_LEAF_NODE)
+				    {
+					    //lpcHydBlock = cFlash_File.GetBlock(uiHyd_Idx,uiJ);
+					    //lpcHe3Block = cFlash_File.GetBlock(uiHe3_Idx,uiJ);
+    //					lpcX_Block = cFlash_File.GetBlock(uiX_Idx,uiJ);
+					    lpcY_Block = cFlash_File.GetBlock(uiY_Idx,uiJ);
+					    for (unsigned int uiL = 0; uiL < cFlash_File.m_uiBlock_Dimensions[0]; uiL++)
+					    {
+						    double dX = ddx * (uiL + 0.5) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0];
+						    vData.push_back(svgplot::svg_pair(dX,lpcY_Block->m_lpdData[uiL]));
+					    }
+					    //cFlash_File.ReleaseBlock(lpcHydBlock);
+					    //cFlash_File.ReleaseBlock(lpcHe3Block);
+    //					cFlash_File.ReleaseBlock(lpcX_Block);
+					    cFlash_File.ReleaseBlock(lpcY_Block);
+				    }
+			    }
+
+			    svgplot::data cPlot;
+			    svgplot::page_parameters	cPlot_Parameters;
+			    char lpszPlotName[128];
+			    if (bSVG && (bSVG_All || iSVG_Num == iFileNum))
+        			sprintf(lpszPlotName,"./%s.svg",cI->c_str());
+                else			
+        			sprintf(lpszPlotName,"%s/%06i.svg",sTempPath.c_str(),szPlot_List.size());
+			    svgplot::axis_parameters	cX_Axis;
+			    svgplot::axis_parameters	cY_Axis;
+			    cY_Axis.m_bLog = true;
+			    cY_Axis.Set_Title(sYTitle.c_str());
+			    cX_Axis.Set_Title(sXTitle.c_str());
+			    cX_Axis.m_dLower_Limit = dX_min;
+			    cX_Axis.m_dUpper_Limit = dX_max;
+			    cY_Axis.m_dLower_Limit = dY_min;
+			    cY_Axis.m_dUpper_Limit = dY_max;
+			    std::ostringstream szTime;
+			    
+			    int iTime_Precision = static_cast<int>(-dTime_Precision + 0.001 + 2);
+			    szTime << "t = ";
+			    szTime.precision(iTime_Precision);
+			    szTime.setf( std::ios::fixed, std:: ios::floatfield ); // floatfield set to fixed
+			    szTime << cFlash_File.m_dTime;
+			    szTime << " s";
+			    
+			    double dTime_Size = dTime_Max_Precision - (dTime_Precision > 0 ? 0 : dTime_Precision);
+			    
+			    svgplot::text_parameters cText_Parameters;
+			    cText_Parameters.m_iFont_Size = 16;
+    //			printf("%s\n",szTime.str().c_str());
+
+
+			    szPlot_List.insert(std::pair<double,std::string>(cFlash_File.m_dTime,lpszPlotName));
+			    // plot data
+			    svgplot::line_parameters 	cLine_Parameters_Ej;
+			    svgplot::line_parameters 	cLine_Parameters_Sh;
+			    unsigned int uiX_Axis = cPlot.Set_X_Axis_Parameters( cX_Axis);
+			    unsigned int uiY_Axis = cPlot.Set_Y_Axis_Parameters( cY_Axis);
+			    cPlot.Set_Plot_Filename(lpszPlotName);
+			    cPlot_Parameters.m_uiNum_Columns = 1;
+			    cPlot_Parameters.m_uiNum_Rows = 1;
+			    cPlot_Parameters.m_dWidth_Inches = 11.0;
+			    cPlot_Parameters.m_dHeight_Inches = 8.5;
+			    unsigned int uiPlot = cPlot.Set_Plot_Data(vData,cLine_Parameters_Ej,uiX_Axis,uiY_Axis);
+			    cPlot.Set_Text_Data(0.95 * dX_max - dTime_Size * 0.030 * dX_max, 0.1 * dY_max, szTime.str().c_str(), cLine_Parameters_Ej, cText_Parameters, uiX_Axis, uiY_Axis);
+			    cPlot.Plot(cPlot_Parameters);
+            }
+		}
+
+/*		for (std::map<double,std::string>::iterator cI = szPlot_List.begin(); cI != szPlot_List.end(); cI++)
+		{
+			std::ostringstream szAnimate_Command;
+			szAnimate_Command << "magick convert -background white -flatten ";
+			szAnimate_Command << cI->second;
+			szAnimate_Command << " ";
+			szAnimate_Command << cI->second;
+			szAnimate_Command << ".png";
+			system(szAnimate_Command.str().c_str());
+		}*/
+        if (bMovie)
+        {
+		    std::ostringstream szAnimate_Command;
+		    szAnimate_Command << "magick -delay " << uiMovie_Frame_Delay;
+		    for (std::map<double,std::string>::iterator cI = szPlot_List.begin(); cI != szPlot_List.end(); cI++)
+		    {
+			    szAnimate_Command << " ";
+			    szAnimate_Command << cI->second;
+		    }
+		    szAnimate_Command << " " << sFilename.str() << "_" << uiMin_File_Process << "_" << uiMax_File_Process << ".mp4";
+		    system(szAnimate_Command.str().c_str());
+		    printf("Movie output as %s_%i_%i.mp4\n",sFilename.str().c_str(),uiMin_File_Process,uiMax_File_Process);
+            // delete tmp files		    
+		    for (std::map<double,std::string>::iterator cI = szPlot_List.begin(); cI != szPlot_List.end(); cI++)
+            {
+                if (cI->second.find(sTempPath)	!= std::string::npos)
+                {	    
+		            fs::path file_path = cI->second;
+                    std::error_code ec; // Prevents exceptions on permission errors
+
+                    if (fs::remove(file_path, ec)) {
+                        //std::cout << "File deleted successfully.\n";
+                    } else if (ec) {
+                        std::cerr << "Error deleting file: " << ec.message() << '\n';
+                    } else {
+                        std::cout << "File did not exist.\n";
+                    }
+                }
+            }
+
+        }
+/*		for (std::map<double,std::string>::iterator cI = szPlot_List.begin(); cI != szPlot_List.end(); cI++)
+		{
+			std::ostringstream szRemove_Command;
+			std::ostringstream szRemove2_Command;
+			szRemove_Command << "rm ";
+			szRemove2_Command << "rm ";
+			szRemove_Command << cI->second;
+			szRemove2_Command << cI->second;
+			szRemove2_Command << ".png";
+			system(szRemove_Command.str().c_str());
+			system(szRemove2_Command.str().c_str());
+		}*/
+	}
+
+	return iError;
+}
