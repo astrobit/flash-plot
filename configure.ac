@@ -28,7 +28,7 @@ PKG_INSTALLDIR
 
 PKG_CHECK_MODULES([xstdlib],[xstdlib-1],[],[AC_MSG_ERROR([" Could not find xstdlib development package (available at http://github.com/astrobit/xlibs)"])])
 PKG_CHECK_MODULES([xio],[xio-1],[],[AC_MSG_ERROR([" Could not find xstdlib development package (available at http://github.com/astrobit/xlibs)"])])
-PKG_CHECK_MODULES([svgplot],[svgplot-1],[],[AC_MSG_ERROR([" Could not find svgplot development package (available at http://github.com/astrobit/svgplot)"])])
+PKG_CHECK_MODULES([svgplot_cpp],[svgplot-cpp-1],[],[AC_MSG_ERROR([" Could not find svgplot development package (available at http://github.com/astrobit/svgplot-cpp)"])])
 #PKG_CHECK_MODULES([HDF5], [hdf5 >= 1.10], [], [AC_MSG_ERROR([HDF5 library not found])])
 AX_LIB_HDF5([serial])
 
