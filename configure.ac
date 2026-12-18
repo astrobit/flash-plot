@@ -26,6 +26,7 @@ AC_PROG_MKDIR_P
 PKG_PROG_PKG_CONFIG
 PKG_INSTALLDIR
 
+PKG_CHECK_MODULES([xflash],[xflash-1],[],[AC_MSG_ERROR([" Could not find xstdlib development package (available at http://github.com/astrobit/xlibs)"])])
 PKG_CHECK_MODULES([xstdlib],[xstdlib-1],[],[AC_MSG_ERROR([" Could not find xstdlib development package (available at http://github.com/astrobit/xlibs)"])])
 PKG_CHECK_MODULES([xio],[xio-1],[],[AC_MSG_ERROR([" Could not find xstdlib development package (available at http://github.com/astrobit/xlibs)"])])
 PKG_CHECK_MODULES([svgplot_cpp],[svgplot-cpp-1],[],[AC_MSG_ERROR([" Could not find svgplot development package (available at http://github.com/astrobit/svgplot-cpp)"])])

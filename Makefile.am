@@ -1,9 +1,10 @@
 AUTOMAKE_OPTIONS = foreign subdir-objects
 bin_PROGRAMS = flash-plot flash-csv
+AM_CPPFLAGS = -I${srcdir}/include ${xflash_CFLAGS} ${hdf5_CFLAGS} ${svgplot_cpp_CFLAGS} ${xstdlib_CFLAGS}
 
 flash_plot_SOURCES = src/flash-plot.cpp
-flash_plot_LDADD = -lxflash -lhdf5 -lsvgplot-cpp -lxstdlib
+flash_plot_LDADD = ${xflash_LIBS} ${hdf5_LIBS} ${svgplot_cpp_LIBS} ${xstdlib_LIBS}
 
 flash_csv_SOURCES = src/flash-csv.cpp
-flash_csv_LDADD = -lxflash -lhdf5 -lxstdlib
+flash_csv_LDADD = ${xflash_LIBS} ${hdf5_LIBS} ${xstdlib_LIBS}
 
