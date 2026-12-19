@@ -1,4 +1,6 @@
 AUTOMAKE_OPTIONS = foreign subdir-objects
+ACLOCAL_AMFLAGS = -I m4
+
 bin_PROGRAMS = flash-plot flash-csv
 AM_CPPFLAGS = -I${srcdir}/include ${xflash_CFLAGS} ${hdf5_CFLAGS} ${svgplot_cpp_CFLAGS} ${xstdlib_CFLAGS}
 
