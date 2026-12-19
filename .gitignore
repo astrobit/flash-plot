@@ -10,3 +10,12 @@ install-sh
 install-sh~
 makefile.save
 missing
+Makefile
+config.log
+config.status
+flash-csv
+flash-plot
+src/.deps/
+src/.dirstamp
+src/*.o
+
