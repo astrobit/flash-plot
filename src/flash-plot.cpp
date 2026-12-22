@@ -380,8 +380,9 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 			    svgplot::data cPlot;
 			    svgplot::page_parameters	cPlot_Parameters;
 			    char lpszPlotName[128];
+			    
 			    if (bSVG && (bSVG_All || iSVG_Num == iFileNum))
-        			sprintf(lpszPlotName,"./%s.svg",cI->c_str());
+        			sprintf(lpszPlotName,"./%s_%s_%s.svg",cI->c_str(), sVarX.empty() ? "x" : sVarX.c_str(), sVarY.c_str());
                 else			
         			sprintf(lpszPlotName,"%s/%06i.svg",sTempPath.c_str(),szPlot_List.size());
 			    svgplot::axis_parameters	cX_Axis;
