@@ -133,7 +133,7 @@ int main(int iArgC, char ** lpszArgV)
     else
     {
         printf("Usage: %s <hdf5-file>\n",lpszArgV[0]);
-        printf("Reads <hdf5-file> and displays variable name and block information\n");
+        printf("Reads <hdf5-file> and outputs <hdf5-file>.csv with the data in human readable form.\n");
     }
 	return 0;
 }

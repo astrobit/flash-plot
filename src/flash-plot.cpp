@@ -390,14 +390,40 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 			    
 			    
 			    cX_Axis.Set_Title(sXTitle.c_str());
+			    if (dX_min == dX_max)
+			    {
+			        if (dX_min == 0.0)
+			        {
+			            dX_min = -1.0;
+			            dX_max = 1.0;
+			        }
+			        else
+			        {
+			            dX_min -= 0.1 * dX_min;
+			            dX_max += 0.1 * dX_max;
+			        }
+			    }
 			    cX_Axis.m_dLower_Limit = dX_min;
 			    cX_Axis.m_dUpper_Limit = dX_max;
 			    cX_Axis.m_bLog = bX_Axis_Log;
 			    
 			    cY_Axis.Set_Title(sYTitle.c_str());
 			    cY_Axis.m_bLog = bY_Axis_Log;
+			    if (dY_min == dY_min)
+			    {
+			        if (dY_min == 0.0)
+			        {
+			            dY_min = -1.0;
+			            dY_max = 1.0;
+			        }
+			        else
+			        {
+			            dY_min -= 0.1 * dY_min;
+			            dY_min += 0.1 * dY_min;
+			        }
+			    }
 			    cY_Axis.m_dLower_Limit = dY_min;
-			    cY_Axis.m_dUpper_Limit = dY_max;
+			    cY_Axis.m_dUpper_Limit = dY_min;
 			    std::ostringstream szTime;
 			    
 			    int iTime_Precision = static_cast<int>(-dTime_Precision + 0.001 + 2);
