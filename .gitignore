@@ -15,6 +15,7 @@ config.log
 config.status
 flash-csv
 flash-plot
+flash-listvars
 src/.deps/
 src/.dirstamp
 src/*.o
