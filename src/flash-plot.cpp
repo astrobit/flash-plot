@@ -526,7 +526,7 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 			szAnimate_Command << ".png";
 			system(szAnimate_Command.str().c_str());
 		}*/
-        if (bMovie)
+        if (bMovie && szPlot_List.size() > 1)
         {
 		    std::ostringstream szAnimate_Command;
 		    std::ostringstream szOutput_Path;
@@ -559,6 +559,11 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
                 }
             }
 
+        }
+        else if (bMovie && szPlot_List.size() <= 1)
+        {
+            std::cerr << "Did not generate movie: one or zero checkpoint files. Try --svg --svg-all insetead." << std::endl;
+            iError = 4;
         }
 /*		for (std::map<double,std::string>::iterator cI = szPlot_List.begin(); cI != szPlot_List.end(); cI++)
 		{
