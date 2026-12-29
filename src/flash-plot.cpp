@@ -209,7 +209,8 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 //			lpCursor[uiI] = ' ';
 //		lpCursor[4] = 0;
 
-		std::vector<std::string> szRet;
+		std::map<int, std::string> mapFiles;
+		
 		DIR * dirList = opendir (".");
 		if (dirList)
 		{
@@ -221,7 +222,13 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 				{
 				    // preliminary mattch ; make sure this is not an SVG or CSV
             		if (strstr(direntInfo->d_name,"svg") == nullptr && strstr(direntInfo->d_name,"csv") == nullptr && strstr(direntInfo->d_name,"mp4") == nullptr)
-    					szRet.push_back(direntInfo->d_name);
+            		{
+		                int nNum_Pos = sFileTitle.size() + 11;
+		                int iFileNum = std::atoi(direntInfo->d_name + nNum_Pos);
+		                if (bMovie && (iFileNum >= iMovie_Num_Min && iFileNum <= iMovie_Num_Max) ||
+		                    bSVG && (bSVG_All || iFileNum == iSVG_Num))
+                		    mapFiles[iFileNum] = direntInfo->d_name;
+    				}
 			    }
 				direntInfo = readdir64(dirList);
 			}
@@ -233,7 +240,7 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 		double	dY_max = -DBL_MAX;
 		double dT_max = -DBL_MAX;
 		// first identify x and y minima and maxima, and time maxima for all data
-		for (std::vector<std::string>::iterator cI = szRet.begin(); cI != szRet.end(); cI++)
+		for (auto cI = mapFiles.begin(); cI != mapFiles.end(); cI++)
 		{
 			XFLASH_File	cFlash_File;
 			XFLASH_Block * lpcBlock;
@@ -244,7 +251,7 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 
 //			printf("opening %s\n",(*cI).c_str());
 //printf("here\n");
-			cFlash_File.Open((*cI).c_str());
+			cFlash_File.Open(cI->second.c_str());
 //printf("here again\n");
 		
 			unsigned int uiX_Idx = sVarX.empty() ? std::numeric_limits<unsigned int>::max() : Find_Variable_Idx(cFlash_File,sVarX.c_str());
@@ -252,7 +259,7 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 			unsigned int uiY_Idx = Find_Variable_Idx(cFlash_File,sVarY.c_str());
 			if (cFlash_File.m_uiNum_Vars <= uiY_Idx)
 			{
-			    fprintf(stderr, "Could not find variable %s in %s\n",sVarY.c_str(), (*cI).c_str());
+			    fprintf(stderr, "Could not find variable %s in %s\n",sVarY.c_str(), cI->second.c_str());
 			    return 3;
 			}
 			//printf("%i %i\n",uiX_Idx,uiY_Idx);
@@ -312,17 +319,17 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 			}
 		}
 //		printf("debug x/y min/max %f %f %f %f\n",dX_min,dX_max,dY_min,dY_max);
-		double dTime_Precision = std::floor(std::log10(dT_max / szRet.size()));
+		double dTime_Precision = std::floor(std::log10(dT_max / mapFiles.size()));
 		double dTime_Max_Precision = std::ceil(std::log10(dT_max));
 		
 		unsigned int uiMin_File_Process = std::numeric_limits<unsigned int>::max();
 		unsigned int uiMax_File_Process = std::numeric_limits<unsigned int>::min();
 		
 		// get the file data and produce a plot for each file
-		for (std::vector<std::string>::iterator cI = szRet.begin(); cI != szRet.end(); cI++)
+		for (auto cI = mapFiles.begin(); cI != mapFiles.end(); cI++)
 		{
 		    int nNum_Pos = sFileTitle.size() + 11;
-		    int iFileNum = std::atoi(cI->c_str() + nNum_Pos);
+		    int iFileNum = std::atoi(cI->second.c_str() + nNum_Pos);
 //		    printf("%s %i\n",cI->c_str(), iFileNum);
 		    if ((bMovie && (iFileNum >= iMovie_Num_Min && iFileNum <= iMovie_Num_Max)) || (bSVG && (bSVG_All || iSVG_Num == iFileNum)))
 		    {
@@ -340,8 +347,8 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
     			XFLASH_Block * lpcX_Block = nullptr;
 			    XFLASH_Block * lpcY_Block = nullptr;
 
-			    cFlash_File.Open((*cI).c_str());
-			    printf("Opened file %s. Time for file is %.1f s\n",(*cI).c_str(),cFlash_File.m_dTime);
+			    cFlash_File.Open(cI->second.c_str());
+			    printf("Opened file %s. Time for file is %.1f s\n",cI->second.c_str(),cFlash_File.m_dTime);
     			unsigned int uiX_Idx = sVarX.empty() ? std::numeric_limits<unsigned int>::max() : Find_Variable_Idx(cFlash_File,sVarX.c_str());
 			    unsigned int uiY_Idx = Find_Variable_Idx(cFlash_File,sVarY.c_str());
 			    
@@ -366,9 +373,9 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 						    double dX = lpcX_Block == nullptr ? ddx * (uiL + 0.5) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0] : lpcX_Block->m_lpdData[uiL];
 						    vData.push_back(svgplot::svg_pair(dX,lpcY_Block->m_lpdData[uiL]));
 						    if (!std::isnormal(dX) && dX != 0.0)
-						        fprintf(stderr, "invalid x value at %i in %s\n", uiL, cI->c_str());
+						        fprintf(stderr, "invalid x value at %i in %s\n", uiL, cI->second.c_str());
 						    if (!std::isnormal(lpcY_Block->m_lpdData[uiL]) && lpcY_Block->m_lpdData[uiL] != 0.0)
-						        fprintf(stderr, "invalid y value at %i in %s\n", uiL, cI->c_str());
+						        fprintf(stderr, "invalid y value at %i in %s\n", uiL, cI->second.c_str());
 					    }
 					    //cFlash_File.ReleaseBlock(lpcHydBlock);
 					    //cFlash_File.ReleaseBlock(lpcHe3Block);
@@ -382,7 +389,7 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 			    char lpszPlotName[128];
 			    
 			    if (bSVG && (bSVG_All || iSVG_Num == iFileNum))
-        			sprintf(lpszPlotName,"./%s_%s_%s.svg",cI->c_str(), sVarX.empty() ? "x" : sVarX.c_str(), sVarY.c_str());
+        			sprintf(lpszPlotName,"./%s_%s_%s.svg",cI->second.c_str(), sVarX.empty() ? "x" : sVarX.c_str(), sVarY.c_str());
                 else			
         			sprintf(lpszPlotName,"%s/%06i.svg",sTempPath.c_str(),szPlot_List.size());
 			    svgplot::axis_parameters	cX_Axis;
