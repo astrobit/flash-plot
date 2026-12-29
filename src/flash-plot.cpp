@@ -327,6 +327,37 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 		unsigned int uiMin_File_Process = std::numeric_limits<unsigned int>::max();
 		unsigned int uiMax_File_Process = std::numeric_limits<unsigned int>::min();
 		
+		class y_subsample
+		{
+		    public:
+		    double dMin;
+		    double dMax;
+		    double dSum;
+		    size_t nCount;
+		    y_subsample()
+		    {
+		        dMin = std::numeric_limits<double>::max();
+		        dMax = std::numeric_limits<double>::min();
+		        dSum = 0.0;
+		        nCount = 0;
+		    }
+		    void Add(double dValue)
+		    {
+		        if (dValue < dMin)
+		            dMin = dValue;
+		        if (dValue > dMax)
+		            dMax = dValue;
+		        dSum += dValue;
+		        nCount++;
+		    }
+		    double Get_Average()
+		    {
+		        return (nCount > 0) ? dSum / nCount : 0;
+		    }
+		};
+		std::map<int,y_subsample> mapSampling;
+		double dX_Point_Size = (dX_max - dX_min) / 547.0; // 547 pixels is the SVG viewing area width
+		
 		// get the file data and produce a plot for each file
 		for (auto cI = mapFiles.begin(); cI != mapFiles.end(); cI++)
 		{
@@ -379,7 +410,13 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 					    for (unsigned int uiL = 0; uiL < cFlash_File.m_uiBlock_Dimensions[0]; uiL++)
 					    {
 						    double dX = lpcX_Block == nullptr ? ddx * (uiL + 0.5) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0] : lpcX_Block->m_lpdData[uiL];
-						    vData.push_back(svgplot::svg_pair(dX,lpcY_Block->m_lpdData[uiL]));
+						    size_t nX_pix = static_cast<std::size_t>((dX - dX_min) / dX_Point_Size);
+						    if (!mapSampling.contains(nX_pix))
+						    {
+    						    mapSampling[nX_pix] = y_subsample();
+						    }
+						    mapSampling[nX_pix].Add(lpcY_Block->m_lpdData[uiL]);
+						    
 						    if (!std::isnormal(dX) && dX != 0.0)
 						        fprintf(stderr, "invalid x value at %i in %s\n", uiL, cI->second.c_str());
 						    if (!std::isnormal(lpcY_Block->m_lpdData[uiL]) && lpcY_Block->m_lpdData[uiL] != 0.0)
@@ -391,6 +428,11 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 					    cFlash_File.ReleaseBlock(lpcY_Block);
 				    }
 			    }
+			    for (auto cI = mapSampling.begin(); cI != mapSampling.end(); cI++)
+			    {
+			        double dX = dX_Point_Size * cI->first + dX_min;
+        		    vData.push_back(svgplot::svg_pair(dX,cI->second.Get_Average()));
+        		}
 
 			    svgplot::data cPlot;
 			    svgplot::page_parameters	cPlot_Parameters;
