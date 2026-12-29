@@ -50,6 +50,7 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
     cCLO.Add_Allowed_Option("--movie", xstdlib::empty,"");
     cCLO.Add_Allowed_Option("--movie-start", xstdlib::integer,"");
     cCLO.Add_Allowed_Option("--movie-end", xstdlib::integer,"");
+    cCLO.Add_Allowed_Option("--debug", xstdlib::empty,"");
     cCLO.Read_Command_Line(i_iArg_Count,i_lpszArg_Values);
     bool bMovie = false;
     bool bSVG = false;
@@ -57,6 +58,7 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
     bool bSVG_All = false;
     bool bX_Axis_Log = false;
     bool bY_Axis_Log = false;
+    bool bDebug = cCLO.Key_Exists("--debug");
     
     unsigned int iMovie_Num_Min = 0;
     unsigned int iMovie_Num_Max = std::numeric_limits<unsigned int>::max();
@@ -349,7 +351,11 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 
 			    cFlash_File.Open(cI->second.c_str());
 			    printf("Opened file %s. Time for file is %.1f s\n",cI->second.c_str(),cFlash_File.m_dTime);
+		        if (bDebug)
+			        printf("Finding x: %s\n", sVarX.empty() ? "x" : sVarX.c_str());
     			unsigned int uiX_Idx = sVarX.empty() ? std::numeric_limits<unsigned int>::max() : Find_Variable_Idx(cFlash_File,sVarX.c_str());
+		        if (bDebug)
+			        printf("Finding y: %s\n", sVarY.c_str());
 			    unsigned int uiY_Idx = Find_Variable_Idx(cFlash_File,sVarY.c_str());
 			    
     //			unsigned int uiHe3_Idx = Find_Variable_Idx(cFlash_File,"he3");
@@ -357,6 +363,8 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 			    std::vector < svgplot::svg_pair> vData;
 			    for (unsigned int uiJ = 0; uiJ < cFlash_File.m_uiNum_Blocks; uiJ++)
 			    {
+			        if (bDebug)
+    			        printf("Block %i, dimensions %i\n", uiJ, cFlash_File.m_uiBlock_Dimensions[0]);
 				    int iOffset = 2 * cFlash_File.m_uiNum_Dimensions * uiJ;
 				    double ddx = (cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 1] - cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0]);
 				    ddx /= (double)cFlash_File.m_uiBlock_Dimensions[0];
@@ -430,7 +438,7 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 			        }
 			    }
 			    cY_Axis.m_dLower_Limit = dY_min;
-			    cY_Axis.m_dUpper_Limit = dY_min;
+			    cY_Axis.m_dUpper_Limit = dY_max;
 			    std::ostringstream szTime;
 			    
 			    int iTime_Precision = static_cast<int>(-dTime_Precision + 0.001 + 2);
@@ -446,6 +454,8 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 			    cText_Parameters.m_iFont_Size = 16;
     //			printf("%s\n",szTime.str().c_str());
 
+		        if (bDebug)
+			        printf("limits (x, y): %f %f %f %f\n", dX_min, dX_max, dY_min, dY_max);
 
 			    szPlot_List.insert(std::pair<double,std::string>(cFlash_File.m_dTime,lpszPlotName));
 			    // plot data
@@ -486,6 +496,7 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 		    }
 		    szOutput_Path << sFilename.str() << "_" << (sVarX.empty() ? "x" : sVarX) << "_" << sVarY << "_" << uiMin_File_Process << "_" << uiMax_File_Process << ".mp4";
 		    szAnimate_Command << " " << szOutput_Path.str();
+		    printf("Generating movie.\n");
 		    system(szAnimate_Command.str().c_str());
 		    printf("Movie output as %s\n",szOutput_Path.str().c_str());
             // delete tmp files		    
