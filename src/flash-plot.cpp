@@ -51,6 +51,11 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
     cCLO.Add_Allowed_Option("--movie-start", xstdlib::integer,"");
     cCLO.Add_Allowed_Option("--movie-end", xstdlib::integer,"");
     cCLO.Add_Allowed_Option("--debug", xstdlib::empty,"");
+    cCLO.Add_Allowed_Option("--show-extents", xstdlib::empty,"");
+    cCLO.Add_Allowed_Option("--x-cut", xstdlib::floating_point,"");
+    cCLO.Add_Allowed_Option("--y-cut", xstdlib::floating_point,"");
+    cCLO.Add_Allowed_Option("--z-cut", xstdlib::floating_point,"");
+    cCLO.Add_Allowed_Option("--r-cut", xstdlib::floating_point,"");
     cCLO.Read_Command_Line(i_iArg_Count,i_lpszArg_Values);
     bool bMovie = false;
     bool bSVG = false;
@@ -59,6 +64,28 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
     bool bX_Axis_Log = false;
     bool bY_Axis_Log = false;
     bool bDebug = cCLO.Key_Exists("--debug");
+    bool bShow_Y_Extents = cCLO.Key_Exists("--show-extents");
+    
+    class cut
+    {
+    public:
+        bool bCut_Selected;
+        double dCut_Value;
+        void Get_Cut(xstdlib::command_line_parse & cCLO, const std::string & sCLI_Option)
+        {
+            if (bCut_Selected = cCLO.Key_Exists(sCLI_Option))
+                dCut_Value = cCLO.Get_Key_Value_Double(sCLI_Option);
+        }
+        bool Test_Cut(const double & i_dValue, const double & i_dd)
+        {
+            return !bCut_Selected || std::abs(dCut_Value - i_dValue) < (0.5 * i_dd);
+        }
+    };
+    
+    cut cX_Cut;
+    cut cY_Cut;
+    cut cZ_Cut;
+    cut cR_Cut;
     
     unsigned int iMovie_Num_Min = 0;
     unsigned int iMovie_Num_Max = std::numeric_limits<unsigned int>::max();
@@ -84,20 +111,71 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
     bX_Axis_Log = cCLO.Key_Exists("--x-axis-log");
     bY_Axis_Log = cCLO.Key_Exists("--y-axis-log");
     
+    cX_Cut.Get_Cut(cCLO,"--x-cut");
+    cY_Cut.Get_Cut(cCLO,"--y-cut");
+    cZ_Cut.Get_Cut(cCLO,"--z-cut");
+    cR_Cut.Get_Cut(cCLO,"--r-cut");
+    
+    size_t nNum_Cut = 0;
+    if (cX_Cut.bCut_Selected)
+        nNum_Cut++;
+    if (cY_Cut.bCut_Selected)
+        nNum_Cut++;
+    if (cZ_Cut.bCut_Selected)
+        nNum_Cut++;
+    if (cR_Cut.bCut_Selected)
+        nNum_Cut++;
+        
+    enum xaxis_type {x, y, z, r, other};
+    xaxis_type eX_Axis;
+    
+    if (nNum_Cut > 2)
+    {
+        std::cerr << "More than two cuts have been selected (--x-cut, --y-cut, etc.) - this will only select data from a single cell. Reduce the number of cuts." << std::endl;
+        iError = 5;
+    }
+    
     if (cCLO.Key_Exists("--x-axis"))
     {
         sVarX = cCLO.Get_Key_Value_String("--x-axis");
+        if (sVarX == std::string("x"))
+            eX_Axis = x;
+        else if (sVarX == std::string("y"))
+            eX_Axis = y;
+        else if (sVarX == std::string("z"))
+            eX_Axis = z;
+        else if (sVarX == std::string("r"))
+            eX_Axis = r;
+        else
+            eX_Axis = other;
     }
+    else
+        eX_Axis = r;
     if (cCLO.Key_Exists("--x-axis-title"))
     {
         sXTitle = cCLO.Get_Key_Value_String("--x-axis-title");
     }
     else
     {
-        if (sVarX.empty())
+        switch (eX_Axis)
+        {
+        case x:
+            sXTitle = std::string("x-position [cm]");
+            break;        
+        case y:
+            sXTitle = std::string("y-position [cm]");
+            break;        
+        case z:
+            sXTitle = std::string("z-position [cm]");
+            break;        
+        case r:
             sXTitle = std::string("Radius [cm]");
-        else
+            break;        
+        case other:
+        default:
             sXTitle = sVarX;
+            break;
+        }
     }
     
     if (!cCLO.Key_Exists("--y-axis"))
@@ -172,14 +250,14 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 "\tWill read all <prefix>_hdf5_chk_* checkpoint files and extract the time,\n\tposition (or <x-variable>), and <y-variable1> data.\n");
         fprintf(stderr,"SVG(s) with plots of the data will be generated from the file(s).\n");
         fprintf(stderr,"A movie can be made as well.\n");
-        fprintf(stderr,"\t--prefix <prefix>: the prefix of the checkpoint files no-default (required parameter).\n");
-        fprintf(stderr,"\t--x-axis <var>: The variable to use for the x-axis; default is x position.\n");
-        fprintf(stderr,"\t--y-axis <var>: The variable to use for the y-axis; no-default (required parameter).\n");
+        fprintf(stderr,"\t--prefix=<prefix>: the prefix of the checkpoint files no-default (required parameter).\n");
+        fprintf(stderr,"\t--x-axis=<var>: The variable to use for the x-axis. To use spatial coordinates, specity r, x, y, or z. Default is r (radius)\n");
+        fprintf(stderr,"\t--y-axis=<var>: The variable to use for the y-axis; no-default (required parameter).\n");
         fprintf(stderr,"\t--movie: generate a movie.\n");
-        fprintf(stderr,"\t--movie-start <num>: # of checkpoint file to start the movie at; default 0.\n");
-        fprintf(stderr,"\t--movie-end <num>: # of checkpoint file to end the movie at; default largest #.\n");
+        fprintf(stderr,"\t--movie-start=<num>: # of checkpoint file to start the movie at; default 0.\n");
+        fprintf(stderr,"\t--movie-end=<num>: # of checkpoint file to end the movie at; default largest #.\n");
         fprintf(stderr,"\t--svg: generate an svg.\n");
-        fprintf(stderr,"\t--svg-num <num>: number of checkpoint file for which to generate an SVG.\n");
+        fprintf(stderr,"\t--svg-num=<num>: number of checkpoint file for which to generate an SVG.\n");
         fprintf(stderr,"\t--svg-all: Generate SVG for all checkpoint files.\n");
 //		fprintf(stderr,"\tThese will be used to generate a movie showing the evolution of these over time.\n");
 
@@ -241,6 +319,7 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 		double	dY_min = DBL_MAX;
 		double	dY_max = -DBL_MAX;
 		double dT_max = -DBL_MAX;
+		
 		// first identify x and y minima and maxima, and time maxima for all data
 		for (auto cI = mapFiles.begin(); cI != mapFiles.end(); cI++)
 		{
@@ -270,9 +349,16 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 //			printf("loop\n");
 			for (unsigned int uiJ = 0; uiJ < cFlash_File.m_uiNum_Blocks; uiJ++)
 			{
+		        if (bDebug)
+			        printf("Preprocess Block %i, dimensions %i,%i,%i\n", uiJ, cFlash_File.m_uiBlock_Dimensions[0], cFlash_File.m_uiBlock_Dimensions[1], cFlash_File.m_uiBlock_Dimensions[2]);
+
 				int iOffset = 2 * cFlash_File.m_uiNum_Dimensions * uiJ;
 				double ddx = (cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 1] - cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0]);
 				ddx /= (double)cFlash_File.m_uiBlock_Dimensions[0];
+				double ddy = (cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 3] - cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 2]);
+				ddy /= (double)cFlash_File.m_uiBlock_Dimensions[1];
+				double ddz = (cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 5] - cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 4]);
+				ddz /= (double)cFlash_File.m_uiBlock_Dimensions[2];
 
 				if (cFlash_File.m_lpeBlock_Node_Type[uiJ] == FR_LEAF_NODE)
 				{
@@ -284,42 +370,128 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 					lpcY_Block = cFlash_File.GetBlock(uiY_Idx,uiJ);
 //					if (lpcY_Block == nullptr)
 //					    printf("y fault\n");
-					for (unsigned int uiL = 0; uiL < cFlash_File.m_uiBlock_Dimensions[0]; uiL++)
+					for (unsigned int uiX = 0; uiX < cFlash_File.m_uiBlock_Dimensions[0]; uiX++)
 					{
-//			printf("block\n");
-                        
-                        if (lpcX_Block == nullptr)
-                        { // use lower and upper bounds of the block for the minimum and maximum
-    						double dXl = ddx * (uiL) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0];
-    						double dXr = ddx * (uiL + 1) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0];
-					        if (dXl < dX_min)
-						        dX_min = dXl;
-					        if (dXr > dX_max)
-						        dX_max = dXr;
-                        }
-                        else
-                        {
-    						double dX = lpcX_Block->m_lpdData[uiL];
-					        if (dX < dX_min)
-						        dX_min = dX;
-					        if (dX > dX_max)
-						        dX_max = dX;
-                        }
-					    if (lpcY_Block->m_lpdData[uiL] < dY_min)
-						    dY_min = lpcY_Block->m_lpdData[uiL];
-					    if (lpcY_Block->m_lpdData[uiL] > dY_max)
-						    dY_max = lpcY_Block->m_lpdData[uiL];
-						if (cFlash_File.m_dTime > dT_max)
-						    dT_max = cFlash_File.m_dTime;
-					}
-//					cFlash_File.ReleaseBlock(lpcHydBlock);
-//					cFlash_File.ReleaseBlock(lpcHe3Block);
-                    if (lpcX_Block != nullptr)
-           			    cFlash_File.ReleaseBlock(lpcX_Block);
-					cFlash_File.ReleaseBlock(lpcY_Block);
-				}
-			}
-		}
+						double dXl = ddx * (uiX) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0];
+						double dXr = ddx * (uiX + 1) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0];
+						double dXc = 0.5 * (dXl + dXr);
+						double dXmin = std::min(dXl, dXr);
+						double dXmax = std::max(dXl, dXr);
+    					for (unsigned int uiY = 0; uiY < cFlash_File.m_uiBlock_Dimensions[1]; uiY++)
+    					{
+						    double dYl = ddy * (uiY) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 2];
+						    double dYr = ddy * (uiY + 1) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 2];
+    						double dYc = 0.5 * (dYl + dYr);
+						    double dYmin = std::min(dYl, dYr);
+						    double dYmax = std::max(dYl, dYr);
+        					for (unsigned int uiZ = 0; uiZ < cFlash_File.m_uiBlock_Dimensions[2]; uiZ++)
+					        {
+						        double dZl = ddz * (uiZ) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 4];
+						        double dZr = ddz * (uiZ + 1) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 4];
+        						double dZc = 0.5 * (dZl + dZr);
+						        double dZmin = std::min(dZl, dZr);
+						        double dZmax = std::max(dZl, dZr);
+						        
+						        double dRc = std::sqrt(dXc * dXc + dYc * dYc + dZc * dZc);
+						        double dRmin = std::sqrt(dXmin * dXmin + dYmin * dYmin + dZmin * dZmin);
+						        double dRmax = std::sqrt(dXmax * dXmax + dYmax * dYmax + dZmax * dZmax);
+						        double ddr = std::sqrt(ddx * ddx + ddy * ddy + ddz * ddz);
+        //			printf("block\n");
+        
+                                // test if this cell qualifies for the cut. If not, ignore the data
+                                if (cX_Cut.Test_Cut(dXc, ddx) && cY_Cut.Test_Cut(dYc, ddy) && cZ_Cut.Test_Cut(dZc, ddz) && cR_Cut.Test_Cut(dRc,ddr))
+                                {
+				                    unsigned int uiL = uiZ * cFlash_File.m_uiBlock_Dimensions[0] * cFlash_File.m_uiBlock_Dimensions[1] + uiY * cFlash_File.m_uiBlock_Dimensions[0] + uiX;
+
+                                    double dXvarMin;
+                                    double dXvarMax;
+                                    double dXvar;
+                                    switch (eX_Axis)
+                                    {
+                                    case x:
+                                        dXvarMin = dXmin;
+                                        dXvarMax = dXmax;
+                                        dXvar = dXc;
+						                break;
+                                    case y:
+                                        dXvarMin = dYmin;
+                                        dXvarMax = dYmax;
+                                        dXvar = dYc;
+						                break;
+                                    case z:
+                                        dXvarMin = dZmin;
+                                        dXvarMax = dZmax;
+                                        dXvar = dZc;
+						                break;
+                                    case r:
+                                        dXvarMin = dRmin;
+                                        dXvarMax = dRmax;
+                                        dXvar = dRc;
+						                break;
+                                    case other:
+                                        dXvar = dXvarMin = dXvarMax = lpcX_Block->m_lpdData[uiL];
+						                break;
+						            }
+				                    if (dXvarMin < dX_min)
+					                    dX_min = dXvarMin;
+				                    if (dXvarMax > dX_max)
+					                    dX_max = dXvarMax;
+					                    
+					                if (!std::isnormal(dXvar) && dXvar != 0.0)
+					                    fprintf(stderr, "invalid x value at %i in %s\n", uiL, cI->second.c_str());
+					                if (!std::isnormal(lpcY_Block->m_lpdData[uiL]) && lpcY_Block->m_lpdData[uiL] != 0.0)
+					                    fprintf(stderr, "invalid y value at %i in %s\n", uiL, cI->second.c_str());
+
+					                if (lpcY_Block->m_lpdData[uiL] < dY_min)
+						                dY_min = lpcY_Block->m_lpdData[uiL];
+					                if (lpcY_Block->m_lpdData[uiL] > dY_max)
+						                dY_max = lpcY_Block->m_lpdData[uiL];
+						            if (cFlash_File.m_dTime > dT_max)
+						                dT_max = cFlash_File.m_dTime;
+					            }
+					        } // z loop
+					    } // y loop
+					} // x loop
+			    } // if leaf
+		    } // block loop
+            if (lpcX_Block != nullptr)
+   			    cFlash_File.ReleaseBlock(lpcX_Block);
+	        cFlash_File.ReleaseBlock(lpcY_Block);
+		} // file map loop
+
+	    if (dX_min == dX_max)
+	    {
+	        if (dX_min == 0.0)
+	        {
+	            dX_min = -1.0;
+	            dX_max = 1.0;
+	        }
+	        else
+	        {
+	            dX_min -= 0.1 * dX_min;
+	            dX_max += 0.1 * dX_max;
+	        }
+	    }
+	    if (dY_min == dY_min)
+	    {
+	        if (dY_min == 0.0)
+	        {
+	            dY_min = -1.0;
+	            dY_max = 1.0;
+	        }
+	        else
+	        {
+	            dY_min -= 0.1 * dY_min;
+	            dY_min += 0.1 * dY_min;
+	        }
+	    }
+	    else
+	    {
+	        double dY_Delta = (dY_max - dY_min);
+	        dY_max += 0.05 * dY_Delta; // give some extra space at top of plot
+	        if (dY_min != 0.0)
+    	        dY_min -= 0.05 * dY_Delta; // give some extra space at bopttom of plot if the bottom of the y-axis is non-zero
+	    }
 //		printf("debug x/y min/max %f %f %f %f\n",dX_min,dX_max,dY_min,dY_max);
 		double dTime_Precision = std::floor(std::log10(dT_max / mapFiles.size()));
 		double dTime_Max_Precision = std::ceil(std::log10(dT_max));
@@ -392,36 +564,77 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
     //			unsigned int uiHe3_Idx = Find_Variable_Idx(cFlash_File,"he3");
     //			unsigned int uiHyd_Idx = Find_Variable_Idx(cFlash_File,"hyd");
 			    std::vector < svgplot::svg_pair> vData;
+			    std::vector < svgplot::svg_pair> vDataMax;
+			    std::vector < svgplot::svg_pair> vDataMin;
 			    for (unsigned int uiJ = 0; uiJ < cFlash_File.m_uiNum_Blocks; uiJ++)
 			    {
 			        if (bDebug)
-    			        printf("Block %i, dimensions %i\n", uiJ, cFlash_File.m_uiBlock_Dimensions[0]);
-				    int iOffset = 2 * cFlash_File.m_uiNum_Dimensions * uiJ;
-				    double ddx = (cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 1] - cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0]);
-				    ddx /= (double)cFlash_File.m_uiBlock_Dimensions[0];
+    			        printf("Block %i, dimensions %i,%i,%i\n", uiJ, cFlash_File.m_uiBlock_Dimensions[0], cFlash_File.m_uiBlock_Dimensions[1], cFlash_File.m_uiBlock_Dimensions[2]);
 
 				    if (cFlash_File.m_lpeBlock_Node_Type[uiJ] == FR_LEAF_NODE)
 				    {
+				        int iOffset = 2 * cFlash_File.m_uiNum_Dimensions * uiJ;
+				        double ddx = (cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 1] - cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0]);
+				        ddx /= (double)cFlash_File.m_uiBlock_Dimensions[0];
+				        double ddy = (cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 3] - cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 2]);
+				        ddy /= (double)cFlash_File.m_uiBlock_Dimensions[1];
+				        double ddz = (cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 5] - cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 4]);
+				        ddz /= (double)cFlash_File.m_uiBlock_Dimensions[2];
+				        double ddr = sqrt(ddx * ddx + ddy * ddy + ddz * ddz);
 					    //lpcHydBlock = cFlash_File.GetBlock(uiHyd_Idx,uiJ);
 					    //lpcHe3Block = cFlash_File.GetBlock(uiHe3_Idx,uiJ);
                         if (!sVarX.empty() && uiX_Idx < cFlash_File.m_uiNum_Vars)
         					lpcX_Block = cFlash_File.GetBlock(uiX_Idx,uiJ);
 					    lpcY_Block = cFlash_File.GetBlock(uiY_Idx,uiJ);
-					    for (unsigned int uiL = 0; uiL < cFlash_File.m_uiBlock_Dimensions[0]; uiL++)
+					    for (unsigned int uiX = 0; uiX < cFlash_File.m_uiBlock_Dimensions[0]; uiX++)
 					    {
-						    double dX = lpcX_Block == nullptr ? ddx * (uiL + 0.5) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0] : lpcX_Block->m_lpdData[uiL];
-						    size_t nX_pix = static_cast<std::size_t>((dX - dX_min) / dX_Point_Size);
-						    if (!mapSampling.contains(nX_pix))
-						    {
-    						    mapSampling[nX_pix] = y_subsample();
-						    }
-						    mapSampling[nX_pix].Add(lpcY_Block->m_lpdData[uiL]);
-						    
-						    if (!std::isnormal(dX) && dX != 0.0)
-						        fprintf(stderr, "invalid x value at %i in %s\n", uiL, cI->second.c_str());
-						    if (!std::isnormal(lpcY_Block->m_lpdData[uiL]) && lpcY_Block->m_lpdData[uiL] != 0.0)
-						        fprintf(stderr, "invalid y value at %i in %s\n", uiL, cI->second.c_str());
-					    }
+						    double dXc = ddx * (uiX + 0.5) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0];
+					        for (unsigned int uiY = 0; uiY < cFlash_File.m_uiBlock_Dimensions[1]; uiY++)
+					        {
+    						    double dYc = ddy * (uiY + 0.5) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 2];
+					            for (unsigned int uiZ = 0; uiZ < cFlash_File.m_uiBlock_Dimensions[2]; uiZ++)
+					            {
+        						    double dZc = ddz * (uiZ + 0.5) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 4];
+        						    double dRc = sqrt(dXc * dXc + dYc * dYc + dZc * dZc);
+                                    // test if this cell qualifies for the cut. If not, ignore the data
+				                    unsigned int uiL = uiZ * cFlash_File.m_uiBlock_Dimensions[0] * cFlash_File.m_uiBlock_Dimensions[1] + uiY * cFlash_File.m_uiBlock_Dimensions[0] + uiX;
+
+                                    if (cX_Cut.Test_Cut(dXc, ddx) && cY_Cut.Test_Cut(dYc, ddy) && cZ_Cut.Test_Cut(dZc, ddz) && cR_Cut.Test_Cut(dRc,ddr))
+                                    {
+                                        double dX;
+                                        switch (eX_Axis)
+                                        {
+                                        case x:
+                                            dX = dXc;
+						                    break;
+                                        case y:
+                                            dX = dYc;
+						                    break;
+                                        case z:
+                                            dX = dZc;
+						                    break;
+                                        case r:
+                                            dX = dRc;
+						                    break;
+                                        case other:
+                                            dX = lpcX_Block->m_lpdData[uiL];;
+						                    break;
+						                }
+						                size_t nX_pix = static_cast<std::size_t>((dX - dX_min) / dX_Point_Size);
+						                if (!mapSampling.contains(nX_pix))
+						                {
+                						    mapSampling[nX_pix] = y_subsample();
+						                }
+						                mapSampling[nX_pix].Add(lpcY_Block->m_lpdData[uiL]);
+						                
+						                if (!std::isnormal(dX) && dX != 0.0)
+						                    fprintf(stderr, "invalid x value at %i in %s\n", uiL, cI->second.c_str());
+						                if (!std::isnormal(lpcY_Block->m_lpdData[uiL]) && lpcY_Block->m_lpdData[uiL] != 0.0)
+						                    fprintf(stderr, "invalid y value at %i in %s\n", uiL, cI->second.c_str());
+						             } // cut test
+						        } // z loop
+						    } // y loop
+					    } // x loop
 					    //cFlash_File.ReleaseBlock(lpcHydBlock);
 					    //cFlash_File.ReleaseBlock(lpcHe3Block);
     //					cFlash_File.ReleaseBlock(lpcX_Block);
@@ -432,6 +645,8 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 			    {
 			        double dX = dX_Point_Size * cI->first + dX_min;
         		    vData.push_back(svgplot::svg_pair(dX,cI->second.Get_Average()));
+        		    vDataMax.push_back(svgplot::svg_pair(dX,cI->second.dMax));
+        		    vDataMin.push_back(svgplot::svg_pair(dX,cI->second.dMin));
         		}
 
 			    svgplot::data cPlot;
@@ -447,38 +662,12 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 			    
 			    
 			    cX_Axis.Set_Title(sXTitle.c_str());
-			    if (dX_min == dX_max)
-			    {
-			        if (dX_min == 0.0)
-			        {
-			            dX_min = -1.0;
-			            dX_max = 1.0;
-			        }
-			        else
-			        {
-			            dX_min -= 0.1 * dX_min;
-			            dX_max += 0.1 * dX_max;
-			        }
-			    }
 			    cX_Axis.m_dLower_Limit = dX_min;
 			    cX_Axis.m_dUpper_Limit = dX_max;
 			    cX_Axis.m_bLog = bX_Axis_Log;
 			    
 			    cY_Axis.Set_Title(sYTitle.c_str());
 			    cY_Axis.m_bLog = bY_Axis_Log;
-			    if (dY_min == dY_min)
-			    {
-			        if (dY_min == 0.0)
-			        {
-			            dY_min = -1.0;
-			            dY_max = 1.0;
-			        }
-			        else
-			        {
-			            dY_min -= 0.1 * dY_min;
-			            dY_min += 0.1 * dY_min;
-			        }
-			    }
 			    cY_Axis.m_dLower_Limit = dY_min;
 			    cY_Axis.m_dUpper_Limit = dY_max;
 			    std::ostringstream szTime;
@@ -501,8 +690,13 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 
 			    szPlot_List.insert(std::pair<double,std::string>(cFlash_File.m_dTime,lpszPlotName));
 			    // plot data
-			    svgplot::line_parameters 	cLine_Parameters_Ej;
-			    svgplot::line_parameters 	cLine_Parameters_Sh;
+			    svgplot::line_parameters 	cLine_Parameters;
+			    svgplot::line_parameters 	cLine_Parameters_Min;
+			    svgplot::line_parameters 	cLine_Parameters_Max;
+			    
+			    cLine_Parameters_Min.m_eColor = svgplot::BLUE;
+			    cLine_Parameters_Max.m_eColor = svgplot::RED;
+			    
 			    unsigned int uiX_Axis = cPlot.Set_X_Axis_Parameters( cX_Axis);
 			    unsigned int uiY_Axis = cPlot.Set_Y_Axis_Parameters( cY_Axis);
 			    cPlot.Set_Plot_Filename(lpszPlotName);
@@ -510,8 +704,14 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 			    cPlot_Parameters.m_uiNum_Rows = 1;
 			    cPlot_Parameters.m_dWidth_Inches = 11.0;
 			    cPlot_Parameters.m_dHeight_Inches = 8.5;
-			    unsigned int uiPlot = cPlot.Set_Plot_Data(vData,cLine_Parameters_Ej,uiX_Axis,uiY_Axis);
-			    cPlot.Set_Text_Data(0.95 * dX_max - dTime_Size * 0.030 * dX_max, 0.1 * dY_max, szTime.str().c_str(), cLine_Parameters_Ej, cText_Parameters, uiX_Axis, uiY_Axis);
+			    unsigned int uiPlot = cPlot.Set_Plot_Data(vData,cLine_Parameters,uiX_Axis,uiY_Axis);
+			    if (bShow_Y_Extents)
+			    {
+    			    unsigned int uiPlotMax = cPlot.Set_Plot_Data(vDataMin,cLine_Parameters_Min,uiX_Axis,uiY_Axis);
+    			    unsigned int uiPlotMin = cPlot.Set_Plot_Data(vDataMax,cLine_Parameters_Max,uiX_Axis,uiY_Axis);
+			    }
+			    
+			    cPlot.Set_Text_Data(0.95 * dX_max - dTime_Size * 0.030 * dX_max, 0.1 * dY_max, szTime.str().c_str(), cLine_Parameters, cText_Parameters, uiX_Axis, uiY_Axis);
 			    cPlot.Plot(cPlot_Parameters);
             }
 		}
