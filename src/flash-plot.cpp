@@ -679,7 +679,7 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
 			    szTime << cFlash_File.m_dTime;
 			    szTime << " s";
 			    
-			    double dTime_Size = dTime_Max_Precision - (dTime_Precision > 0 ? 0 : dTime_Precision);
+			    double dTime_Size = szTime.str().size();
 			    
 			    svgplot::text_parameters cText_Parameters;
 			    cText_Parameters.m_iFont_Size = 16;
@@ -710,8 +710,10 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
     			    unsigned int uiPlotMax = cPlot.Set_Plot_Data(vDataMin,cLine_Parameters_Min,uiX_Axis,uiY_Axis);
     			    unsigned int uiPlotMin = cPlot.Set_Plot_Data(vDataMax,cLine_Parameters_Max,uiX_Axis,uiY_Axis);
 			    }
+			    double dText_Size_Pix = dTime_Size * 10;
+			    double dText_Size_X = dText_Size_Pix * dX_Point_Size;
 			    
-			    cPlot.Set_Text_Data(0.95 * dX_max - dTime_Size * 0.030 * dX_max, 0.1 * dY_max, szTime.str().c_str(), cLine_Parameters, cText_Parameters, uiX_Axis, uiY_Axis);
+			    cPlot.Set_Text_Data(dX_max - dText_Size_X, 0.1 * dY_max, szTime.str().c_str(), cLine_Parameters, cText_Parameters, uiX_Axis, uiY_Axis);
 			    cPlot.Plot(cPlot_Parameters);
             }
 		}
