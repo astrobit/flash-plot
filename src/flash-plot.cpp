@@ -1,40 +1,301 @@
+/*
+   flash-plot
+
+   Plots one variable from a series of FLASH checkpoint files against position,
+   radius, or another variable. Produces SVG plots, a movie, or both.
+
+   Checkpoint files are looked up in the current directory and must be named
+   <prefix>_hdf5_chk_<number>. Making a movie requires ImageMagick ("magick").
+
+   Required options:
+     --prefix, -p <prefix>      Prefix of the checkpoint files
+     --y-axis <var>             Variable to plot
+     --svg and/or --movie       What to produce; with neither, nothing is made
+
+   SVG options (one of these is required with --svg):
+     --svg-num <num>            Plot only this checkpoint file number
+     --svg-all                  Plot every checkpoint file
+
+   Movie options:
+     --movie-start <num>        First checkpoint file number (default 0)
+     --movie-end <num>          Last checkpoint file number (default: largest)
+
+   Axis options:
+     --x-axis <var>             x, y, z, r (radius; default), or a variable name
+     --x-axis-title <text>      Axis titles; the defaults are based on what is
+     --y-axis-title <text>        being plotted
+     --x-axis-log               Use a logarithmic axis
+     --y-axis-log
+     --show-extents             Also plot the minimum (blue) and maximum (red)
+                                  value found at each x position
+
+   Data selection (at most two may be combined):
+     --x-cut, --y-cut, --z-cut, --r-cut <value>
+                                Only use cells that lie at this coordinate
+
+   --debug                      Print extra progress information
+
+   How it works:
+     1. Find the checkpoint files that were asked for.
+     2. Read all of them once to find axis limits, so that every plot (and every
+        movie frame) uses the same scale.
+     3. Read them again, average the cells that share a horizontal pixel, and
+        write one SVG per file.
+     4. For a movie, combine the SVGs using ImageMagick and delete the
+        temporary ones.
+
+   Exit codes:
+     0  success
+     1  no y-axis given
+     2  no file prefix given
+     3  --svg given without a file number, 
+     4  not enough checkpoint files to make a movie
+     5  too many cuts given
+     6  a variable was not found
+
+*/
+
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <xflash.h>
-#include <dirent.h>
-#include <string>
-#include <vector>
-#include <cfloat>
-#include <utility>
 #include <cstring>
-#include <map>
-#include <sstream>
-#include <svg_plot.h>
-#include <limits>
-#include <xstdlib.h>
 #include <filesystem>
 #include <iostream>
+#include <limits>
+#include <map>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <xflash.h>
+#include <svg_plot.h>
+#include <xstdlib.h>
 
 namespace fs = std::filesystem;
 
-unsigned int  Find_Variable_Idx(const XFLASH_File & cFile, const char * i_lpszVar_Name)
-{
-	unsigned int uiVariable_Idx = 0;
-	unsigned int uiLen = strlen(i_lpszVar_Name);
+// Width in pixels of the plotting area within the SVG. Data is averaged down to
+// one point per pixel, since finer detail would not be visible.
+static const double PLOT_WIDTH_PIXELS = 547.0;
 
-	while (uiVariable_Idx < cFile.m_uiNum_Vars && (strncmp(cFile.m_lpszVar_Names[uiVariable_Idx],i_lpszVar_Name,uiLen) != 0 || (strncmp(cFile.m_lpszVar_Names[uiVariable_Idx],i_lpszVar_Name,uiLen) == 0 && cFile.m_lpszVar_Names[uiVariable_Idx][uiLen] != ' ' && cFile.m_lpszVar_Names[uiVariable_Idx][uiLen] != 0)))
-	{
-//		printf("%s:%s\n",cFile.m_lpszVar_Names[uiVariable_Idx],i_lpszVar_Name);
-		uiVariable_Idx++;
-	}
-	
-	return uiVariable_Idx;
+// Approximate width in pixels of a character in the time label.
+static const double LABEL_CHAR_WIDTH_PIXELS = 10.0;
+
+// Text between the prefix and the number in a checkpoint file's name.
+static const char * const CHECKPOINT_TAG = "_hdf5_chk";
+
+static const unsigned int NO_VARIABLE = std::numeric_limits<unsigned int>::max();
+
+
+// ----------------------------------------------------------------------------
+// Types
+// ----------------------------------------------------------------------------
+
+// What is plotted along the x-axis.
+enum class X_Axis_Type
+{
+    X,
+    Y,
+    Z,
+    Radius,
+    Variable    // a variable from the file, rather than a spatial coordinate
+};
+
+// An optional restriction of the data to cells at one value of a coordinate.
+struct Cut
+{
+    bool bSelected = false;
+    double dValue = 0.0;
+
+    void Read_Option(xstdlib::command_line_parse & cCLO, const std::string & sOption)
+    {
+        bSelected = cCLO.Key_Exists(sOption);
+        if (bSelected)
+            dValue = cCLO.Get_Key_Value_Double(sOption);
+    }
+
+    // True if a cell with this center and width contains the cut value. Always
+    // true if the cut is not in use.
+    bool Test(double i_dCenter, double i_dWidth) const
+    {
+        return !bSelected || std::abs(dValue - i_dCenter) < (0.5 * i_dWidth);
+    }
+};
+
+// Everything requested on the command line.
+struct Plot_Options
+{
+    std::string sPrefix;
+
+    X_Axis_Type eX_Axis = X_Axis_Type::Radius;
+    std::string sVarX;          // as typed by the user; empty if not given
+    std::string sVarY;
+    std::string sX_Title;
+    std::string sY_Title;
+    bool bX_Axis_Log = false;
+    bool bY_Axis_Log = false;
+    bool bShow_Y_Extents = false;
+
+    Cut cX_Cut;
+    Cut cY_Cut;
+    Cut cZ_Cut;
+    Cut cR_Cut;
+
+    bool bSVG = false;
+    bool bSVG_All = false;
+    int iSVG_Num = -1;
+
+    bool bMovie = false;
+    unsigned int uiMovie_Num_Min = 0;
+    unsigned int uiMovie_Num_Max = std::numeric_limits<unsigned int>::max();
+    unsigned int uiMovie_Frame_Delay = 8;   // in 1/100 s, as used by ImageMagick
+
+    bool bDebug = false;
+
+    // Should this checkpoint file number be part of the movie?
+    bool Is_Movie_File(int i_iFile_Num) const
+    {
+        const unsigned int uiFile_Num = static_cast<unsigned int>(i_iFile_Num);
+        return bMovie && uiFile_Num >= uiMovie_Num_Min && uiFile_Num <= uiMovie_Num_Max;
+    }
+
+    // Should an SVG be kept for this checkpoint file number?
+    bool Is_SVG_File(int i_iFile_Num) const
+    {
+        return bSVG && (bSVG_All || i_iFile_Num == iSVG_Num);
+    }
+
+    // Name of the x-axis for use in output filenames.
+    std::string X_Name() const
+    {
+        return sVarX.empty() ? std::string("r") : sVarX;
+    }
+};
+
+// The range of a cell along one coordinate.
+struct Interval
+{
+    double dMin;
+    double dCenter;
+    double dMax;
+};
+
+// The parts of a cell that are needed for plotting.
+struct Cell
+{
+    Interval cX;        // position along the plot's x-axis
+    double dY_Value;    // value of the plot's y-axis variable
+};
+
+// Range of the data over all checkpoint files.
+struct Data_Limits
+{
+    double dX_Min = DBL_MAX;
+    double dX_Max = -DBL_MAX;
+    double dY_Min = DBL_MAX;
+    double dY_Max = -DBL_MAX;
+    double dTime_Max = -DBL_MAX;
+
+    // Width of a pixel, in x-axis units.
+    double X_Pixel_Size() const
+    {
+        return (dX_Max - dX_Min) / PLOT_WIDTH_PIXELS;
+    }
+};
+
+// Accumulates the y values of all cells that share a horizontal pixel.
+class Y_Subsample
+{
+public:
+    double dMin = std::numeric_limits<double>::max();
+    double dMax = std::numeric_limits<double>::lowest();
+
+    void Add(double i_dValue)
+    {
+        dMin = std::min(dMin, i_dValue);
+        dMax = std::max(dMax, i_dValue);
+        m_dSum += i_dValue;
+        m_nCount++;
+    }
+
+    double Get_Average() const
+    {
+        return (m_nCount > 0) ? m_dSum / m_nCount : 0.0;
+    }
+
+private:
+    double m_dSum = 0.0;
+    size_t m_nCount = 0;
+};
+
+typedef std::map<int, std::string> File_Map;        // file number -> filename
+typedef std::map<int, Y_Subsample> Sample_Map;      // pixel -> samples
+typedef std::map<double, std::string> Plot_Map;     // simulation time -> SVG path
+
+
+// ----------------------------------------------------------------------------
+// Command line
+// ----------------------------------------------------------------------------
+
+static void Print_Usage(const char * i_lpszProgram)
+{
+    fprintf(stderr, "Usage: %s --prefix <prefix> --y-axis <var> [options]\n", i_lpszProgram);
+    fprintf(stderr,
+        "\tWill read all <prefix>_hdf5_chk_* checkpoint files and extract the time,\n"
+        "\tposition (or <x-variable>), and <y-variable1> data.\n");
+    fprintf(stderr, "SVG(s) with plots of the data will be generated from the file(s).\n");
+    fprintf(stderr, "A movie can be made as well.\n");
+    fprintf(stderr, "\t--prefix=<prefix>: the prefix of the checkpoint files no-default (required parameter).\n");
+    fprintf(stderr, "\t--x-axis=<var>: The variable to use for the x-axis. To use spatial coordinates, specify r, x, y, or z. Default is r (radius)\n");
+    fprintf(stderr, "\t--y-axis=<var>: The variable to use for the y-axis; no-default (required parameter).\n");
+    fprintf(stderr, "\t--movie: generate a movie.\n");
+    fprintf(stderr, "\t--movie-start=<num>: # of checkpoint file to start the movie at; default 0.\n");
+    fprintf(stderr, "\t--movie-end=<num>: # of checkpoint file to end the movie at; default largest #.\n");
+    fprintf(stderr, "\t--svg: generate an svg.\n");
+    fprintf(stderr, "\t--svg-num=<num>: number of checkpoint file for which to generate an SVG.\n");
+    fprintf(stderr, "\t--svg-all: Generate SVG for all checkpoint files.\n");
 }
 
-int main(int i_iArg_Count, const char * i_lpszArg_Values[])
+static X_Axis_Type Parse_X_Axis_Type(const std::string & i_sName)
+{
+    if (i_sName == "x")
+        return X_Axis_Type::X;
+    if (i_sName == "y")
+        return X_Axis_Type::Y;
+    if (i_sName == "z")
+        return X_Axis_Type::Z;
+    if (i_sName == "r")
+        return X_Axis_Type::Radius;
+    return X_Axis_Type::Variable;
+}
+
+static std::string Default_X_Title(const Plot_Options & i_cOptions)
+{
+    switch (i_cOptions.eX_Axis)
+    {
+    case X_Axis_Type::X:
+        return "x-position [cm]";
+    case X_Axis_Type::Y:
+        return "y-position [cm]";
+    case X_Axis_Type::Z:
+        return "z-position [cm]";
+    case X_Axis_Type::Radius:
+        return "Radius [cm]";
+    case X_Axis_Type::Variable:
+    default:
+        return i_cOptions.sVarX;
+    }
+}
+
+// Reads the command line into o_cOptions. Returns 0, or an exit code if the
+// options are not usable. If several things are wrong all of them are reported,
+// and the code for the last one is returned.
+static int Read_Options(int i_iArg_Count, const char * i_lpszArg_Values[], Plot_Options & o_cOptions)
 {
     int iError = 0;
-    
+
     xstdlib::command_line_parse cCLO;
     cCLO.Add_Allowed_Option("--x-axis", xstdlib::string,"");
     cCLO.Add_Allowed_Option("--x-axis-log", xstdlib::empty,"");
@@ -56,730 +317,657 @@ int main(int i_iArg_Count, const char * i_lpszArg_Values[])
     cCLO.Add_Allowed_Option("--y-cut", xstdlib::floating_point,"");
     cCLO.Add_Allowed_Option("--z-cut", xstdlib::floating_point,"");
     cCLO.Add_Allowed_Option("--r-cut", xstdlib::floating_point,"");
-    cCLO.Read_Command_Line(i_iArg_Count,i_lpszArg_Values);
-    bool bMovie = false;
-    bool bSVG = false;
-    int iSVG_Num = -1;
-    bool bSVG_All = false;
-    bool bX_Axis_Log = false;
-    bool bY_Axis_Log = false;
-    bool bDebug = cCLO.Key_Exists("--debug");
-    bool bShow_Y_Extents = cCLO.Key_Exists("--show-extents");
-    
-    class cut
-    {
-    public:
-        bool bCut_Selected;
-        double dCut_Value;
-        void Get_Cut(xstdlib::command_line_parse & cCLO, const std::string & sCLI_Option)
-        {
-            if (bCut_Selected = cCLO.Key_Exists(sCLI_Option))
-                dCut_Value = cCLO.Get_Key_Value_Double(sCLI_Option);
-        }
-        bool Test_Cut(const double & i_dValue, const double & i_dd)
-        {
-            return !bCut_Selected || std::abs(dCut_Value - i_dValue) < (0.5 * i_dd);
-        }
-    };
-    
-    cut cX_Cut;
-    cut cY_Cut;
-    cut cZ_Cut;
-    cut cR_Cut;
-    
-    unsigned int iMovie_Num_Min = 0;
-    unsigned int iMovie_Num_Max = std::numeric_limits<unsigned int>::max();
-    std::string sFileTitle;
-    std::string sVarX;
-    std::string sVarY;
-    std::string sXTitle;
-    std::string sYTitle;
-    std::string sTempPath;
-    
-    unsigned int uiMovie_Frame_Delay = 8;
-    
-    std::error_code ec;
-    fs::path temp_dir = fs::temp_directory_path(ec);
-    if (ec) {
-        // Handle missing/invalid temp directory
-        sTempPath = std::string("/tmp");
-    }
-    else
-    {
-        sTempPath = temp_dir;
-    }
-    bX_Axis_Log = cCLO.Key_Exists("--x-axis-log");
-    bY_Axis_Log = cCLO.Key_Exists("--y-axis-log");
-    
-    cX_Cut.Get_Cut(cCLO,"--x-cut");
-    cY_Cut.Get_Cut(cCLO,"--y-cut");
-    cZ_Cut.Get_Cut(cCLO,"--z-cut");
-    cR_Cut.Get_Cut(cCLO,"--r-cut");
-    
-    size_t nNum_Cut = 0;
-    if (cX_Cut.bCut_Selected)
-        nNum_Cut++;
-    if (cY_Cut.bCut_Selected)
-        nNum_Cut++;
-    if (cZ_Cut.bCut_Selected)
-        nNum_Cut++;
-    if (cR_Cut.bCut_Selected)
-        nNum_Cut++;
-        
-    enum xaxis_type {x, y, z, r, other};
-    xaxis_type eX_Axis;
-    
-    if (nNum_Cut > 2)
+    cCLO.Add_Allowed_Option("--movie-frame-delay", xstdlib::integer,"");
+
+    cCLO.Read_Command_Line(i_iArg_Count, i_lpszArg_Values);
+
+    o_cOptions.bDebug = cCLO.Key_Exists("--debug");
+    o_cOptions.bShow_Y_Extents = cCLO.Key_Exists("--show-extents");
+    o_cOptions.bX_Axis_Log = cCLO.Key_Exists("--x-axis-log");
+    o_cOptions.bY_Axis_Log = cCLO.Key_Exists("--y-axis-log");
+
+    // Cuts
+    o_cOptions.cX_Cut.Read_Option(cCLO, "--x-cut");
+    o_cOptions.cY_Cut.Read_Option(cCLO, "--y-cut");
+    o_cOptions.cZ_Cut.Read_Option(cCLO, "--z-cut");
+    o_cOptions.cR_Cut.Read_Option(cCLO, "--r-cut");
+
+    const int iNum_Cuts = o_cOptions.cX_Cut.bSelected + o_cOptions.cY_Cut.bSelected
+                        + o_cOptions.cZ_Cut.bSelected + o_cOptions.cR_Cut.bSelected;
+    if (iNum_Cuts > 2)
     {
         std::cerr << "More than two cuts have been selected (--x-cut, --y-cut, etc.) - this will only select data from a single cell. Reduce the number of cuts." << std::endl;
         iError = 5;
     }
-    
+
+    // Axes
     if (cCLO.Key_Exists("--x-axis"))
     {
-        sVarX = cCLO.Get_Key_Value_String("--x-axis");
-        if (sVarX == std::string("x"))
-            eX_Axis = x;
-        else if (sVarX == std::string("y"))
-            eX_Axis = y;
-        else if (sVarX == std::string("z"))
-            eX_Axis = z;
-        else if (sVarX == std::string("r"))
-            eX_Axis = r;
-        else
-            eX_Axis = other;
+        o_cOptions.sVarX = cCLO.Get_Key_Value_String("--x-axis");
+        o_cOptions.eX_Axis = Parse_X_Axis_Type(o_cOptions.sVarX);
     }
-    else
-        eX_Axis = r;
+
     if (cCLO.Key_Exists("--x-axis-title"))
-    {
-        sXTitle = cCLO.Get_Key_Value_String("--x-axis-title");
-    }
+        o_cOptions.sX_Title = cCLO.Get_Key_Value_String("--x-axis-title");
     else
-    {
-        switch (eX_Axis)
-        {
-        case x:
-            sXTitle = std::string("x-position [cm]");
-            break;        
-        case y:
-            sXTitle = std::string("y-position [cm]");
-            break;        
-        case z:
-            sXTitle = std::string("z-position [cm]");
-            break;        
-        case r:
-            sXTitle = std::string("Radius [cm]");
-            break;        
-        case other:
-        default:
-            sXTitle = sVarX;
-            break;
-        }
-    }
-    
-    if (!cCLO.Key_Exists("--y-axis"))
+        o_cOptions.sX_Title = Default_X_Title(o_cOptions);
+
+    if (cCLO.Key_Exists("--y-axis"))
+        o_cOptions.sVarY = cCLO.Get_Key_Value_String("--y-axis");
+    else
     {
         iError = 1;
         fprintf(stderr, "No y-axis specified\n");
     }
-    else
-        sVarY = cCLO.Get_Key_Value_String("--y-axis");
-    
-    if (cCLO.Key_Exists("--y-axis-title"))
-    {
-        sYTitle = cCLO.Get_Key_Value_String("--y-axis-title");
-    }
-    else
-        sYTitle = sVarY;
 
-    if (!cCLO.Key_Exists("--prefix") && !cCLO.Key_Exists("-p"))
+    if (cCLO.Key_Exists("--y-axis-title"))
+        o_cOptions.sY_Title = cCLO.Get_Key_Value_String("--y-axis-title");
+    else
+        o_cOptions.sY_Title = o_cOptions.sVarY;
+
+    // Input files
+    if (cCLO.Key_Exists("--prefix"))
+        o_cOptions.sPrefix = cCLO.Get_Key_Value_String("--prefix");
+    else if (cCLO.Key_Exists("-p"))
+        o_cOptions.sPrefix = cCLO.Get_Key_Value_String("-p");
+    else
     {
         iError = 2;
         fprintf(stderr, "File prefix not specified\n");
     }
-    else if (cCLO.Key_Exists("--prefix"))
+
+    // SVG output
+    o_cOptions.bSVG = cCLO.Key_Exists("--svg");
+    if (o_cOptions.bSVG)
     {
-        sFileTitle = cCLO.Get_Key_Value_String("--prefix");
-    }
-    else
-        sFileTitle = cCLO.Get_Key_Value_String("-p");
-    
-    if (cCLO.Key_Exists("--svg"))
-    {
-        bSVG = true;
-        if (!cCLO.Key_Exists("--svg-num"))
+        const bool bHas_Num = cCLO.Key_Exists("--svg-num");
+        o_cOptions.bSVG_All = cCLO.Key_Exists("--svg-all");
+
+        if (o_cOptions.bSVG_All)
         {
-            if (!cCLO.Key_Exists("--svg-all"))
+            if (bHas_Num)
+                fprintf(stdout, "SVG all requested, but a number was also specified; generating all SVG\n");
+        }
+        else if (bHas_Num)
+            o_cOptions.iSVG_Num = cCLO.Get_Key_Value_UInt("--svg-num");
+        else
+        {
+            iError = 3;
+            fprintf(stderr, "SVG requested but file number not specified\n");
+        }
+    }
+
+    // Movie output
+    o_cOptions.bMovie = cCLO.Key_Exists("--movie");
+    if (o_cOptions.bMovie)
+    {
+        if (cCLO.Key_Exists("--movie-start"))
+            o_cOptions.uiMovie_Num_Min = cCLO.Get_Key_Value_UInt("--movie-start");
+        if (cCLO.Key_Exists("--movie-end"))
+            o_cOptions.uiMovie_Num_Max = cCLO.Get_Key_Value_UInt("--movie-end");
+        if (cCLO.Key_Exists("--movie-frame-delay"))
+            o_cOptions.uiMovie_Frame_Delay = cCLO.Get_Key_Value_UInt("--movie-frame-delay");
+    }
+
+    return iError;
+}
+
+
+// ----------------------------------------------------------------------------
+// Reading checkpoint files
+// ----------------------------------------------------------------------------
+
+// Extracts the file number from a checkpoint filename.
+static int Get_File_Number(const std::string & i_sFilename, const std::string & i_sPrefix)
+{
+    const size_t nNum_Pos = i_sPrefix.size() + 10;
+    if (nNum_Pos >= i_sFilename.size())
+        return 0;
+    return std::atoi(i_sFilename.c_str() + nNum_Pos);
+}
+
+// Finds the checkpoint files in the current directory that are needed for the
+// requested plots and movie.
+static File_Map Find_Checkpoint_Files(const Plot_Options & i_cOptions)
+{
+    File_Map mapFiles;
+    const std::string sPattern = i_cOptions.sPrefix + CHECKPOINT_TAG;
+
+    std::error_code ec; // an unreadable directory is treated as an empty one
+    for (const fs::directory_entry & cEntry : fs::directory_iterator(".", ec))
+    {
+        const std::string sName = cEntry.path().filename().string();
+        const auto Contains = [&sName](const std::string & i_sText)
+        {
+            return sName.find(i_sText) != std::string::npos;
+        };
+
+        // Skip output that was generated from a checkpoint file, as its name
+        // starts with the name of that file.
+        // NOTE: the pattern may match anywhere in the name, so a prefix of "run"
+        // also finds "test_run_hdf5_chk_0001", and misreads its number.
+        if (!Contains(sPattern) || Contains("svg") || Contains("csv") || Contains("mp4"))
+            continue;
+
+        const int iFile_Num = Get_File_Number(sName, i_cOptions.sPrefix);
+        if (i_cOptions.Is_Movie_File(iFile_Num) || i_cOptions.Is_SVG_File(iFile_Num))
+            mapFiles[iFile_Num] = sName;
+    }
+    return mapFiles;
+}
+
+// Returns the index of a variable, or m_uiNum_Vars if the file does not have it.
+// Names in the file may be padded with spaces, which are ignored.
+static unsigned int Find_Variable_Idx(const XFLASH_File & i_cFile, const std::string & i_sName)
+{
+    const size_t nLen = i_sName.size();
+    unsigned int uiIdx = 0;
+    for (; uiIdx < i_cFile.m_uiNum_Vars; uiIdx++)
+    {
+        const char * lpszName = i_cFile.m_lpszVar_Names[uiIdx];
+        if (strncmp(lpszName, i_sName.c_str(), nLen) == 0 &&
+            (lpszName[nLen] == ' ' || lpszName[nLen] == 0))
+            break;
+    }
+    return uiIdx;
+}
+
+// Looks up the variables to be plotted. o_uiX_Idx is set to NO_VARIABLE if the
+// x-axis is a spatial coordinate. Returns false, after printing a message, if a
+// variable is not in the file.
+static bool Find_Plot_Variables(const XFLASH_File & i_cFile, const std::string & i_sFilename,
+                                const Plot_Options & i_cOptions,
+                                unsigned int & o_uiX_Idx, unsigned int & o_uiY_Idx)
+{
+    o_uiX_Idx = NO_VARIABLE;
+    if (i_cOptions.eX_Axis == X_Axis_Type::Variable)
+    {
+        o_uiX_Idx = Find_Variable_Idx(i_cFile, i_cOptions.sVarX);
+        if (o_uiX_Idx >= i_cFile.m_uiNum_Vars)
+        {
+            fprintf(stderr, "Could not find variable %s in %s\n", i_cOptions.sVarX.c_str(), i_sFilename.c_str());
+            return false;
+        }
+    }
+
+    o_uiY_Idx = Find_Variable_Idx(i_cFile, i_cOptions.sVarY);
+    if (o_uiY_Idx >= i_cFile.m_uiNum_Vars)
+    {
+        fprintf(stderr, "Could not find variable %s in %s\n", i_cOptions.sVarY.c_str(), i_sFilename.c_str());
+        return false;
+    }
+    return true;
+}
+
+// Returns the range covered by a cell, given the lower edge of its block, the
+// width of a cell, and the cell's index within the block.
+static Interval Get_Cell_Interval(double i_dBlock_Lower, double i_dWidth, unsigned int i_uiIdx)
+{
+    const double dLeft = i_dWidth * i_uiIdx + i_dBlock_Lower;
+    const double dRight = i_dWidth * (i_uiIdx + 1) + i_dBlock_Lower;
+
+    Interval cResult;
+    cResult.dMin = std::min(dLeft, dRight);
+    cResult.dCenter = i_dWidth * (i_uiIdx + 0.5) + i_dBlock_Lower;
+    cResult.dMax = std::max(dLeft, dRight);
+    return cResult;
+}
+
+static double Magnitude(double i_dX, double i_dY, double i_dZ)
+{
+    return std::sqrt(i_dX * i_dX + i_dY * i_dY + i_dZ * i_dZ);
+}
+
+// True for ordinary numbers and zero; false for NaN, infinity, and denormals.
+static bool Is_Valid(double i_dValue)
+{
+    return std::isnormal(i_dValue) || i_dValue == 0.0;
+}
+
+// Calls i_fnVisit(const Cell &) for every cell that passes the cuts.
+//
+// FLASH stores its adaptive mesh as a tree of blocks, each holding a small grid
+// of cells. Only the leaf blocks (those that have not been refined further) hold
+// the finest data for their region, so all other blocks are skipped.
+//
+// i_lpszDebug_Label starts the line that is printed per block with --debug.
+template <typename Visitor>
+static void For_Each_Selected_Cell(XFLASH_File & i_cFile, const std::string & i_sFilename,
+                                   const Plot_Options & i_cOptions,
+                                   unsigned int i_uiX_Idx, unsigned int i_uiY_Idx,
+                                   const char * i_lpszDebug_Label, Visitor i_fnVisit)
+{
+    // Number of cells along each side of a block; the same for all blocks.
+    const unsigned int uiNum_X = i_cFile.m_uiBlock_Dimensions[0];
+    const unsigned int uiNum_Y = i_cFile.m_uiBlock_Dimensions[1];
+    const unsigned int uiNum_Z = i_cFile.m_uiBlock_Dimensions[2];
+
+    for (unsigned int uiBlock = 0; uiBlock < i_cFile.m_uiNum_Blocks; uiBlock++)
+    {
+        if (i_cOptions.bDebug)
+            printf("%s %u, dimensions %u,%u,%u\n", i_lpszDebug_Label, uiBlock, uiNum_X, uiNum_Y, uiNum_Z);
+
+        if (i_cFile.m_lpeBlock_Node_Type[uiBlock] != FR_LEAF_NODE)
+            continue;
+
+        // The bounding box array holds a (lower, upper) pair per dimension per
+        // block.
+        const unsigned int uiOffset = 2 * i_cFile.m_uiNum_Dimensions * uiBlock;
+        const auto * lpdBox = i_cFile.m_lpdBlock_Bounding_Box + uiOffset;
+
+        // Size of a single cell, and the length of its diagonal
+        const double ddx = (lpdBox[1] - lpdBox[0]) / (double)uiNum_X;
+        const double ddy = i_cFile.m_uiNum_Dimensions >= 2 ? (lpdBox[3] - lpdBox[2]) / (double)uiNum_Y : 0;
+        const double ddz = i_cFile.m_uiNum_Dimensions >= 3 ? (lpdBox[5] - lpdBox[4]) / (double)uiNum_Z : 0;
+        const double ddr = Magnitude(ddx, ddy, ddz);
+
+        XFLASH_Block * lpcX_Block = nullptr;    // only used if x is a variable
+        if (i_uiX_Idx != NO_VARIABLE)
+            lpcX_Block = i_cFile.GetBlock(i_uiX_Idx, uiBlock);
+        XFLASH_Block * lpcY_Block = i_cFile.GetBlock(i_uiY_Idx, uiBlock);
+
+        for (unsigned int uiX = 0; uiX < uiNum_X; uiX++)
+        {
+            const Interval cX = Get_Cell_Interval(lpdBox[0], ddx, uiX);
+            for (unsigned int uiY = 0; uiY < uiNum_Y; uiY++)
             {
-                iError = 3;
-                fprintf(stderr, "SVG requested but file number not specified\n");
+                const Interval cY = Get_Cell_Interval(lpdBox[2], ddy, uiY);
+                for (unsigned int uiZ = 0; uiZ < uiNum_Z; uiZ++)
+                {
+                    const Interval cZ = Get_Cell_Interval(lpdBox[4], ddz, uiZ);
+
+                    // Distance of the cell from the origin.
+                    // NOTE: the limits assume that coordinates are not negative;
+                    // for negative ones the lower corner is the farther one.
+                    Interval cR;
+                    cR.dMin = Magnitude(cX.dMin, cY.dMin, cZ.dMin);
+                    cR.dCenter = Magnitude(cX.dCenter, cY.dCenter, cZ.dCenter);
+                    cR.dMax = Magnitude(cX.dMax, cY.dMax, cZ.dMax);
+
+                    if (!i_cOptions.cX_Cut.Test(cX.dCenter, ddx) ||
+                        !i_cOptions.cY_Cut.Test(cY.dCenter, ddy) ||
+                        !i_cOptions.cZ_Cut.Test(cZ.dCenter, ddz) ||
+                        !i_cOptions.cR_Cut.Test(cR.dCenter, ddr))
+                        continue;
+
+                    // Cell data is stored with x varying fastest, then y, then z.
+                    const unsigned int uiCell = uiZ * uiNum_X * uiNum_Y + uiY * uiNum_X + uiX;
+
+                    Cell cCell;
+                    cCell.dY_Value = lpcY_Block->m_lpdData[uiCell];
+                    switch (i_cOptions.eX_Axis)
+                    {
+                    case X_Axis_Type::X:
+                        cCell.cX = cX;
+                        break;
+                    case X_Axis_Type::Y:
+                        cCell.cX = cY;
+                        break;
+                    case X_Axis_Type::Z:
+                        cCell.cX = cZ;
+                        break;
+                    case X_Axis_Type::Radius:
+                        cCell.cX = cR;
+                        break;
+                    case X_Axis_Type::Variable:
+                        // A variable has a single value throughout the cell
+                        cCell.cX.dMin = cCell.cX.dCenter = cCell.cX.dMax = lpcX_Block->m_lpdData[uiCell];
+                        break;
+                    }
+
+                    // Warn about bad data, but plot it regardless
+                    if (!Is_Valid(cCell.cX.dCenter))
+                        fprintf(stderr, "invalid x value at %u in %s\n", uiCell, i_sFilename.c_str());
+                    if (!Is_Valid(cCell.dY_Value))
+                        fprintf(stderr, "invalid y value at %u in %s\n", uiCell, i_sFilename.c_str());
+
+                    i_fnVisit(cCell);
+                }
             }
-            else
+        }
+
+        if (lpcX_Block != nullptr)
+            i_cFile.ReleaseBlock(lpcX_Block);
+        i_cFile.ReleaseBlock(lpcY_Block);
+    }
+}
+
+
+// ----------------------------------------------------------------------------
+// Axis limits
+// ----------------------------------------------------------------------------
+
+// Finds the range of the data over all files. Returns false if a variable is
+// missing from one of the files.
+static bool Find_Data_Limits(const File_Map & i_mapFiles, const Plot_Options & i_cOptions,
+                             Data_Limits & o_cLimits)
+{
+    for (const auto & cEntry : i_mapFiles)
+    {
+        const std::string & sFilename = cEntry.second;
+
+        XFLASH_File cFile;
+        cFile.Open(sFilename.c_str());
+
+        unsigned int uiX_Idx, uiY_Idx;
+        if (!Find_Plot_Variables(cFile, sFilename, i_cOptions, uiX_Idx, uiY_Idx))
+            return false;
+
+        For_Each_Selected_Cell(cFile, sFilename, i_cOptions, uiX_Idx, uiY_Idx, "Preprocess Block",
+            [&](const Cell & i_cCell)
             {
-                bSVG_All = true;
-            }
+                o_cLimits.dX_Min = std::min(o_cLimits.dX_Min, i_cCell.cX.dMin);
+                o_cLimits.dX_Max = std::max(o_cLimits.dX_Max, i_cCell.cX.dMax);
+                o_cLimits.dY_Min = std::min(o_cLimits.dY_Min, i_cCell.dY_Value);
+                o_cLimits.dY_Max = std::max(o_cLimits.dY_Max, i_cCell.dY_Value);
+                o_cLimits.dTime_Max = std::max(o_cLimits.dTime_Max, (double)cFile.m_dTime);
+            });
+    }
+    return true;
+}
+
+// Widens the limits so that the axes never have zero length, and so that there
+// is some space around the data.
+static void Pad_Limits(Data_Limits & io_cLimits)
+{
+    double & dX_Min = io_cLimits.dX_Min;
+    double & dX_Max = io_cLimits.dX_Max;
+    double & dY_Min = io_cLimits.dY_Min;
+    double & dY_Max = io_cLimits.dY_Max;
+
+    if (dX_Min == dX_Max)
+    {
+        if (dX_Min == 0.0)
+        {
+            dX_Min = -1.0;
+            dX_Max = 1.0;
         }
         else
         {
-            if (cCLO.Key_Exists("--svg-all"))
-            {
-                bSVG_All = true;
-                fprintf(stdout, "SVG all requested, but a number was also specified; generating all SVG\n");
-            }
-            else
-                iSVG_Num = cCLO.Get_Key_Value_UInt("--svg-num");
+            dX_Min -= 0.1 * dX_Min;
+            dX_Max += 0.1 * dX_Max;
         }
     }
-//    printf("svg num %i\n",iSVG_Num);
-    bMovie = cCLO.Key_Exists("--movie");
-    if (bMovie)
+
+    if (dY_Min == dY_Max)
     {
-        if (cCLO.Key_Exists("--movie-start"))
-            iMovie_Num_Min = cCLO.Get_Key_Value_UInt("--movie-start");
-        if (cCLO.Key_Exists("--movie-end"))
-            iMovie_Num_Max = cCLO.Get_Key_Value_UInt("--movie-end");
-        if (cCLO.Key_Exists("--movie-frame-delay"))
-            uiMovie_Frame_Delay = cCLO.Get_Key_Value_UInt("--movie-frame-delay");
+        if (dY_Min == 0.0)
+        {
+            dY_Min = -1.0;
+            dY_Max = 1.0;
+        }
+        else
+        {
+            dY_Min -= 0.1 * dY_Min;
+            dY_Max += 0.1 * dY_Max;
+        }
     }
-    
-    if (iError != 0)
-	{
-		fprintf(stderr,"Usage: %s --prefix <prefix> --y-axis <var> [options]\n",i_lpszArg_Values[0]);
-		fprintf(stderr,
-"\tWill read all <prefix>_hdf5_chk_* checkpoint files and extract the time,\n\tposition (or <x-variable>), and <y-variable1> data.\n");
-        fprintf(stderr,"SVG(s) with plots of the data will be generated from the file(s).\n");
-        fprintf(stderr,"A movie can be made as well.\n");
-        fprintf(stderr,"\t--prefix=<prefix>: the prefix of the checkpoint files no-default (required parameter).\n");
-        fprintf(stderr,"\t--x-axis=<var>: The variable to use for the x-axis. To use spatial coordinates, specity r, x, y, or z. Default is r (radius)\n");
-        fprintf(stderr,"\t--y-axis=<var>: The variable to use for the y-axis; no-default (required parameter).\n");
-        fprintf(stderr,"\t--movie: generate a movie.\n");
-        fprintf(stderr,"\t--movie-start=<num>: # of checkpoint file to start the movie at; default 0.\n");
-        fprintf(stderr,"\t--movie-end=<num>: # of checkpoint file to end the movie at; default largest #.\n");
-        fprintf(stderr,"\t--svg: generate an svg.\n");
-        fprintf(stderr,"\t--svg-num=<num>: number of checkpoint file for which to generate an SVG.\n");
-        fprintf(stderr,"\t--svg-all: Generate SVG for all checkpoint files.\n");
-//		fprintf(stderr,"\tThese will be used to generate a movie showing the evolution of these over time.\n");
+    else
+    {
+        // Add some space above the data, and also below it unless the axis
+        // starts at zero.
+        const double dY_Delta = dY_Max - dY_Min;
+        dY_Max += 0.05 * dY_Delta;
+        if (dY_Min != 0.0)
+            dY_Min -= 0.05 * dY_Delta;
+    }
+}
 
-	}
-	else
-	{
-//		const char *lpszFileTitle  = i_lpszArg_Values[1];
-//		const char *lpszVariable_X  = i_lpszArg_Values[2];
-//		const char *lpszVariable_Y  = i_lpszArg_Values[2];
-		std::stringstream sFilename;
-		sFilename << sFileTitle << "_hdf5_chk";
-		printf("filename %s\n",sFilename.str().c_str());
-//		char lpszVar_X_Fixed[5];
-//		char lpszVar_Y_Fixed[5];
-//		strcpy(lpszVar_X_Fixed,lpszVariable_X);
-/*		char *  lpCursor = lpszVar_X_Fixed;
-		unsigned int uiI = 0;
-		while (lpCursor[uiI] != 0)
-			uiI++;
-		for (; uiI < 4; uiI++)
-			lpCursor[uiI] = ' ';
-		lpCursor[4] = 0;*/
-//		char * lpCursor = lpszVar_Y_Fixed;
-//		unsigned int uiI;
-//		uiI = 0;
-//		while (lpCursor[uiI] != 0)
-//			uiI++;
-//		for (; uiI < 4; uiI++)
-//			lpCursor[uiI] = ' ';
-//		lpCursor[4] = 0;
 
-		std::map<int, std::string> mapFiles;
-		
-		DIR * dirList = opendir (".");
-		if (dirList)
-		{
-			dirent64 * direntInfo = readdir64(dirList);
-			while (direntInfo)
-			{
-//				printf("%s\n",direntInfo->d_name);
-				if (strstr(direntInfo->d_name,sFilename.str().c_str()) != nullptr)
-				{
-				    // preliminary mattch ; make sure this is not an SVG or CSV
-            		if (strstr(direntInfo->d_name,"svg") == nullptr && strstr(direntInfo->d_name,"csv") == nullptr && strstr(direntInfo->d_name,"mp4") == nullptr)
-            		{
-		                int nNum_Pos = sFileTitle.size() + 11;
-		                int iFileNum = std::atoi(direntInfo->d_name + nNum_Pos);
-		                if (bMovie && (iFileNum >= iMovie_Num_Min && iFileNum <= iMovie_Num_Max) ||
-		                    bSVG && (bSVG_All || iFileNum == iSVG_Num))
-                		    mapFiles[iFileNum] = direntInfo->d_name;
-    				}
-			    }
-				direntInfo = readdir64(dirList);
-			}
-		}
-		std::map<double,std::string > szPlot_List;
-		double dX_min = DBL_MAX;
-		double dX_max = -DBL_MAX;
-		double	dY_min = DBL_MAX;
-		double	dY_max = -DBL_MAX;
-		double dT_max = -DBL_MAX;
-		
-		// first identify x and y minima and maxima, and time maxima for all data
-		for (auto cI = mapFiles.begin(); cI != mapFiles.end(); cI++)
-		{
-			XFLASH_File	cFlash_File;
-			XFLASH_Block * lpcBlock;
-//			XFLASH_Block * lpcHydBlock;
-//			XFLASH_Block * lpcHe3Block;
-			XFLASH_Block * lpcX_Block = nullptr;
-			XFLASH_Block * lpcY_Block = nullptr;
+// ----------------------------------------------------------------------------
+// Plots
+// ----------------------------------------------------------------------------
 
-//			printf("opening %s\n",(*cI).c_str());
-//printf("here\n");
-			cFlash_File.Open(cI->second.c_str());
-//printf("here again\n");
-		
-			unsigned int uiX_Idx = sVarX.empty() ? std::numeric_limits<unsigned int>::max() : Find_Variable_Idx(cFlash_File,sVarX.c_str());
-//			printf("find\n");
-			unsigned int uiY_Idx = Find_Variable_Idx(cFlash_File,sVarY.c_str());
-			if (cFlash_File.m_uiNum_Vars <= uiY_Idx)
-			{
-			    fprintf(stderr, "Could not find variable %s in %s\n",sVarY.c_str(), cI->second.c_str());
-			    return 3;
-			}
-			//printf("%i %i\n",uiX_Idx,uiY_Idx);
-//			unsigned int uiHe3_Idx = Find_Variable_Idx(cFlash_File,"he3");
-//			unsigned int uiHyd_Idx = Find_Variable_Idx(cFlash_File,"hyd");
-//			printf("loop\n");
-			for (unsigned int uiJ = 0; uiJ < cFlash_File.m_uiNum_Blocks; uiJ++)
-			{
-		        if (bDebug)
-			        printf("Preprocess Block %i, dimensions %i,%i,%i\n", uiJ, cFlash_File.m_uiBlock_Dimensions[0], cFlash_File.m_uiBlock_Dimensions[1], cFlash_File.m_uiBlock_Dimensions[2]);
+// Formats the time label. The number of decimals is based on the average time
+// between files, so that consecutive plots have distinct labels.
+static std::string Format_Time(double i_dTime, double i_dTime_Max, size_t i_nNum_Files)
+{
+    const double dMagnitude = std::floor(std::log10(i_dTime_Max / i_nNum_Files));
 
-				int iOffset = 2 * cFlash_File.m_uiNum_Dimensions * uiJ;
-				double ddx = (cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 1] - cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0]);
-				ddx /= (double)cFlash_File.m_uiBlock_Dimensions[0];
-				double ddy = (cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 3] - cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 2]);
-				ddy /= (double)cFlash_File.m_uiBlock_Dimensions[1];
-				double ddz = (cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 5] - cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 4]);
-				ddz /= (double)cFlash_File.m_uiBlock_Dimensions[2];
+    std::ostringstream szTime;
+    szTime.precision(static_cast<int>(-dMagnitude + 0.001 + 2)); // 0.001 guards against rounding down
+    szTime.setf(std::ios::fixed, std::ios::floatfield);
+    szTime << "t = " << i_dTime << " s";
+    return szTime.str();
+}
 
-				if (cFlash_File.m_lpeBlock_Node_Type[uiJ] == FR_LEAF_NODE)
-				{
-//			printf("leaf\n");
-//					lpcHydBlock = cFlash_File.GetBlock(uiHyd_Idx,uiJ);
-//					lpcHe3Block = cFlash_File.GetBlock(uiHe3_Idx,uiJ);
-                    if (!sVarX.empty() && uiX_Idx < cFlash_File.m_uiNum_Vars)
-    					lpcX_Block = cFlash_File.GetBlock(uiX_Idx,uiJ);
-					lpcY_Block = cFlash_File.GetBlock(uiY_Idx,uiJ);
-//					if (lpcY_Block == nullptr)
-//					    printf("y fault\n");
-					for (unsigned int uiX = 0; uiX < cFlash_File.m_uiBlock_Dimensions[0]; uiX++)
-					{
-						double dXl = ddx * (uiX) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0];
-						double dXr = ddx * (uiX + 1) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0];
-						double dXc = 0.5 * (dXl + dXr);
-						double dXmin = std::min(dXl, dXr);
-						double dXmax = std::max(dXl, dXr);
-    					for (unsigned int uiY = 0; uiY < cFlash_File.m_uiBlock_Dimensions[1]; uiY++)
-    					{
-						    double dYl = ddy * (uiY) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 2];
-						    double dYr = ddy * (uiY + 1) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 2];
-    						double dYc = 0.5 * (dYl + dYr);
-						    double dYmin = std::min(dYl, dYr);
-						    double dYmax = std::max(dYl, dYr);
-        					for (unsigned int uiZ = 0; uiZ < cFlash_File.m_uiBlock_Dimensions[2]; uiZ++)
-					        {
-						        double dZl = ddz * (uiZ) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 4];
-						        double dZr = ddz * (uiZ + 1) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 4];
-        						double dZc = 0.5 * (dZl + dZr);
-						        double dZmin = std::min(dZl, dZr);
-						        double dZmax = std::max(dZl, dZr);
-						        
-						        double dRc = std::sqrt(dXc * dXc + dYc * dYc + dZc * dZc);
-						        double dRmin = std::sqrt(dXmin * dXmin + dYmin * dYmin + dZmin * dZmin);
-						        double dRmax = std::sqrt(dXmax * dXmax + dYmax * dYmax + dZmax * dZmax);
-						        double ddr = std::sqrt(ddx * ddx + ddy * ddy + ddz * ddz);
-        //			printf("block\n");
-        
-                                // test if this cell qualifies for the cut. If not, ignore the data
-                                if (cX_Cut.Test_Cut(dXc, ddx) && cY_Cut.Test_Cut(dYc, ddy) && cZ_Cut.Test_Cut(dZc, ddz) && cR_Cut.Test_Cut(dRc,ddr))
-                                {
-				                    unsigned int uiL = uiZ * cFlash_File.m_uiBlock_Dimensions[0] * cFlash_File.m_uiBlock_Dimensions[1] + uiY * cFlash_File.m_uiBlock_Dimensions[0] + uiX;
-
-                                    double dXvarMin;
-                                    double dXvarMax;
-                                    double dXvar;
-                                    switch (eX_Axis)
-                                    {
-                                    case x:
-                                        dXvarMin = dXmin;
-                                        dXvarMax = dXmax;
-                                        dXvar = dXc;
-						                break;
-                                    case y:
-                                        dXvarMin = dYmin;
-                                        dXvarMax = dYmax;
-                                        dXvar = dYc;
-						                break;
-                                    case z:
-                                        dXvarMin = dZmin;
-                                        dXvarMax = dZmax;
-                                        dXvar = dZc;
-						                break;
-                                    case r:
-                                        dXvarMin = dRmin;
-                                        dXvarMax = dRmax;
-                                        dXvar = dRc;
-						                break;
-                                    case other:
-                                        dXvar = dXvarMin = dXvarMax = lpcX_Block->m_lpdData[uiL];
-						                break;
-						            }
-				                    if (dXvarMin < dX_min)
-					                    dX_min = dXvarMin;
-				                    if (dXvarMax > dX_max)
-					                    dX_max = dXvarMax;
-					                    
-					                if (!std::isnormal(dXvar) && dXvar != 0.0)
-					                    fprintf(stderr, "invalid x value at %i in %s\n", uiL, cI->second.c_str());
-					                if (!std::isnormal(lpcY_Block->m_lpdData[uiL]) && lpcY_Block->m_lpdData[uiL] != 0.0)
-					                    fprintf(stderr, "invalid y value at %i in %s\n", uiL, cI->second.c_str());
-
-					                if (lpcY_Block->m_lpdData[uiL] < dY_min)
-						                dY_min = lpcY_Block->m_lpdData[uiL];
-					                if (lpcY_Block->m_lpdData[uiL] > dY_max)
-						                dY_max = lpcY_Block->m_lpdData[uiL];
-						            if (cFlash_File.m_dTime > dT_max)
-						                dT_max = cFlash_File.m_dTime;
-					            }
-					        } // z loop
-					    } // y loop
-					} // x loop
-			    } // if leaf
-		    } // block loop
-            if (lpcX_Block != nullptr)
-   			    cFlash_File.ReleaseBlock(lpcX_Block);
-	        cFlash_File.ReleaseBlock(lpcY_Block);
-		} // file map loop
-
-	    if (dX_min == dX_max)
-	    {
-	        if (dX_min == 0.0)
-	        {
-	            dX_min = -1.0;
-	            dX_max = 1.0;
-	        }
-	        else
-	        {
-	            dX_min -= 0.1 * dX_min;
-	            dX_max += 0.1 * dX_max;
-	        }
-	    }
-	    if (dY_min == dY_min)
-	    {
-	        if (dY_min == 0.0)
-	        {
-	            dY_min = -1.0;
-	            dY_max = 1.0;
-	        }
-	        else
-	        {
-	            dY_min -= 0.1 * dY_min;
-	            dY_min += 0.1 * dY_min;
-	        }
-	    }
-	    else
-	    {
-	        double dY_Delta = (dY_max - dY_min);
-	        dY_max += 0.05 * dY_Delta; // give some extra space at top of plot
-	        if (dY_min != 0.0)
-    	        dY_min -= 0.05 * dY_Delta; // give some extra space at bopttom of plot if the bottom of the y-axis is non-zero
-	    }
-//		printf("debug x/y min/max %f %f %f %f\n",dX_min,dX_max,dY_min,dY_max);
-		double dTime_Precision = std::floor(std::log10(dT_max / mapFiles.size()));
-		double dTime_Max_Precision = std::ceil(std::log10(dT_max));
-		
-		unsigned int uiMin_File_Process = std::numeric_limits<unsigned int>::max();
-		unsigned int uiMax_File_Process = std::numeric_limits<unsigned int>::min();
-		
-		class y_subsample
-		{
-		    public:
-		    double dMin;
-		    double dMax;
-		    double dSum;
-		    size_t nCount;
-		    y_subsample()
-		    {
-		        dMin = std::numeric_limits<double>::max();
-		        dMax = std::numeric_limits<double>::min();
-		        dSum = 0.0;
-		        nCount = 0;
-		    }
-		    void Add(double dValue)
-		    {
-		        if (dValue < dMin)
-		            dMin = dValue;
-		        if (dValue > dMax)
-		            dMax = dValue;
-		        dSum += dValue;
-		        nCount++;
-		    }
-		    double Get_Average()
-		    {
-		        return (nCount > 0) ? dSum / nCount : 0;
-		    }
-		};
-		std::map<int,y_subsample> mapSampling;
-		double dX_Point_Size = (dX_max - dX_min) / 547.0; // 547 pixels is the SVG viewing area width
-		
-		// get the file data and produce a plot for each file
-		for (auto cI = mapFiles.begin(); cI != mapFiles.end(); cI++)
-		{
-		    int nNum_Pos = sFileTitle.size() + 11;
-		    int iFileNum = std::atoi(cI->second.c_str() + nNum_Pos);
-//		    printf("%s %i\n",cI->c_str(), iFileNum);
-		    if ((bMovie && (iFileNum >= iMovie_Num_Min && iFileNum <= iMovie_Num_Max)) || (bSVG && (bSVG_All || iSVG_Num == iFileNum)))
-		    {
-		        if (bMovie && (iFileNum >= iMovie_Num_Min && iFileNum <= iMovie_Num_Max))
-		        {
-    		        if (iFileNum < uiMin_File_Process)
-    		            uiMin_File_Process = iFileNum;
-    		        if (iFileNum > uiMax_File_Process)
-    		            uiMax_File_Process = iFileNum;
-    		    }
-			    XFLASH_File	cFlash_File;
-			    XFLASH_Block * lpcBlock;
-    //			XFLASH_Block * lpcHydBlock;
-    //			XFLASH_Block * lpcHe3Block;
-    			XFLASH_Block * lpcX_Block = nullptr;
-			    XFLASH_Block * lpcY_Block = nullptr;
-
-			    cFlash_File.Open(cI->second.c_str());
-			    printf("Opened file %s. Time for file is %.1f s\n",cI->second.c_str(),cFlash_File.m_dTime);
-		        if (bDebug)
-			        printf("Finding x: %s\n", sVarX.empty() ? "x" : sVarX.c_str());
-    			unsigned int uiX_Idx = sVarX.empty() ? std::numeric_limits<unsigned int>::max() : Find_Variable_Idx(cFlash_File,sVarX.c_str());
-		        if (bDebug)
-			        printf("Finding y: %s\n", sVarY.c_str());
-			    unsigned int uiY_Idx = Find_Variable_Idx(cFlash_File,sVarY.c_str());
-			    
-    //			unsigned int uiHe3_Idx = Find_Variable_Idx(cFlash_File,"he3");
-    //			unsigned int uiHyd_Idx = Find_Variable_Idx(cFlash_File,"hyd");
-			    std::vector < svgplot::svg_pair> vData;
-			    std::vector < svgplot::svg_pair> vDataMax;
-			    std::vector < svgplot::svg_pair> vDataMin;
-			    for (unsigned int uiJ = 0; uiJ < cFlash_File.m_uiNum_Blocks; uiJ++)
-			    {
-			        if (bDebug)
-    			        printf("Block %i, dimensions %i,%i,%i\n", uiJ, cFlash_File.m_uiBlock_Dimensions[0], cFlash_File.m_uiBlock_Dimensions[1], cFlash_File.m_uiBlock_Dimensions[2]);
-
-				    if (cFlash_File.m_lpeBlock_Node_Type[uiJ] == FR_LEAF_NODE)
-				    {
-				        int iOffset = 2 * cFlash_File.m_uiNum_Dimensions * uiJ;
-				        double ddx = (cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 1] - cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0]);
-				        ddx /= (double)cFlash_File.m_uiBlock_Dimensions[0];
-				        double ddy = (cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 3] - cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 2]);
-				        ddy /= (double)cFlash_File.m_uiBlock_Dimensions[1];
-				        double ddz = (cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 5] - cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 4]);
-				        ddz /= (double)cFlash_File.m_uiBlock_Dimensions[2];
-				        double ddr = sqrt(ddx * ddx + ddy * ddy + ddz * ddz);
-					    //lpcHydBlock = cFlash_File.GetBlock(uiHyd_Idx,uiJ);
-					    //lpcHe3Block = cFlash_File.GetBlock(uiHe3_Idx,uiJ);
-                        if (!sVarX.empty() && uiX_Idx < cFlash_File.m_uiNum_Vars)
-        					lpcX_Block = cFlash_File.GetBlock(uiX_Idx,uiJ);
-					    lpcY_Block = cFlash_File.GetBlock(uiY_Idx,uiJ);
-					    for (unsigned int uiX = 0; uiX < cFlash_File.m_uiBlock_Dimensions[0]; uiX++)
-					    {
-						    double dXc = ddx * (uiX + 0.5) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 0];
-					        for (unsigned int uiY = 0; uiY < cFlash_File.m_uiBlock_Dimensions[1]; uiY++)
-					        {
-    						    double dYc = ddy * (uiY + 0.5) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 2];
-					            for (unsigned int uiZ = 0; uiZ < cFlash_File.m_uiBlock_Dimensions[2]; uiZ++)
-					            {
-        						    double dZc = ddz * (uiZ + 0.5) + cFlash_File.m_lpdBlock_Bounding_Box[iOffset + 4];
-        						    double dRc = sqrt(dXc * dXc + dYc * dYc + dZc * dZc);
-                                    // test if this cell qualifies for the cut. If not, ignore the data
-				                    unsigned int uiL = uiZ * cFlash_File.m_uiBlock_Dimensions[0] * cFlash_File.m_uiBlock_Dimensions[1] + uiY * cFlash_File.m_uiBlock_Dimensions[0] + uiX;
-
-                                    if (cX_Cut.Test_Cut(dXc, ddx) && cY_Cut.Test_Cut(dYc, ddy) && cZ_Cut.Test_Cut(dZc, ddz) && cR_Cut.Test_Cut(dRc,ddr))
-                                    {
-                                        double dX;
-                                        switch (eX_Axis)
-                                        {
-                                        case x:
-                                            dX = dXc;
-						                    break;
-                                        case y:
-                                            dX = dYc;
-						                    break;
-                                        case z:
-                                            dX = dZc;
-						                    break;
-                                        case r:
-                                            dX = dRc;
-						                    break;
-                                        case other:
-                                            dX = lpcX_Block->m_lpdData[uiL];;
-						                    break;
-						                }
-						                size_t nX_pix = static_cast<std::size_t>((dX - dX_min) / dX_Point_Size);
-						                if (!mapSampling.contains(nX_pix))
-						                {
-                						    mapSampling[nX_pix] = y_subsample();
-						                }
-						                mapSampling[nX_pix].Add(lpcY_Block->m_lpdData[uiL]);
-						                
-						                if (!std::isnormal(dX) && dX != 0.0)
-						                    fprintf(stderr, "invalid x value at %i in %s\n", uiL, cI->second.c_str());
-						                if (!std::isnormal(lpcY_Block->m_lpdData[uiL]) && lpcY_Block->m_lpdData[uiL] != 0.0)
-						                    fprintf(stderr, "invalid y value at %i in %s\n", uiL, cI->second.c_str());
-						             } // cut test
-						        } // z loop
-						    } // y loop
-					    } // x loop
-					    //cFlash_File.ReleaseBlock(lpcHydBlock);
-					    //cFlash_File.ReleaseBlock(lpcHe3Block);
-    //					cFlash_File.ReleaseBlock(lpcX_Block);
-					    cFlash_File.ReleaseBlock(lpcY_Block);
-				    }
-			    }
-			    for (auto cI = mapSampling.begin(); cI != mapSampling.end(); cI++)
-			    {
-			        double dX = dX_Point_Size * cI->first + dX_min;
-        		    vData.push_back(svgplot::svg_pair(dX,cI->second.Get_Average()));
-        		    vDataMax.push_back(svgplot::svg_pair(dX,cI->second.dMax));
-        		    vDataMin.push_back(svgplot::svg_pair(dX,cI->second.dMin));
-        		}
-
-			    svgplot::data cPlot;
-			    svgplot::page_parameters	cPlot_Parameters;
-			    char lpszPlotName[128];
-			    
-			    if (bSVG && (bSVG_All || iSVG_Num == iFileNum))
-        			sprintf(lpszPlotName,"./%s_%s_%s.svg",cI->second.c_str(), sVarX.empty() ? "x" : sVarX.c_str(), sVarY.c_str());
-                else			
-        			sprintf(lpszPlotName,"%s/%06i.svg",sTempPath.c_str(),szPlot_List.size());
-			    svgplot::axis_parameters	cX_Axis;
-			    svgplot::axis_parameters	cY_Axis;
-			    
-			    
-			    cX_Axis.Set_Title(sXTitle.c_str());
-			    cX_Axis.m_dLower_Limit = dX_min;
-			    cX_Axis.m_dUpper_Limit = dX_max;
-			    cX_Axis.m_bLog = bX_Axis_Log;
-			    
-			    cY_Axis.Set_Title(sYTitle.c_str());
-			    cY_Axis.m_bLog = bY_Axis_Log;
-			    cY_Axis.m_dLower_Limit = dY_min;
-			    cY_Axis.m_dUpper_Limit = dY_max;
-			    std::ostringstream szTime;
-			    
-			    int iTime_Precision = static_cast<int>(-dTime_Precision + 0.001 + 2);
-			    szTime << "t = ";
-			    szTime.precision(iTime_Precision);
-			    szTime.setf( std::ios::fixed, std:: ios::floatfield ); // floatfield set to fixed
-			    szTime << cFlash_File.m_dTime;
-			    szTime << " s";
-			    
-			    double dTime_Size = szTime.str().size();
-			    
-			    svgplot::text_parameters cText_Parameters;
-			    cText_Parameters.m_iFont_Size = 16;
-    //			printf("%s\n",szTime.str().c_str());
-
-		        if (bDebug)
-			        printf("limits (x, y): %f %f %f %f\n", dX_min, dX_max, dY_min, dY_max);
-
-			    szPlot_List.insert(std::pair<double,std::string>(cFlash_File.m_dTime,lpszPlotName));
-			    // plot data
-			    svgplot::line_parameters 	cLine_Parameters;
-			    svgplot::line_parameters 	cLine_Parameters_Min;
-			    svgplot::line_parameters 	cLine_Parameters_Max;
-			    
-			    cLine_Parameters_Min.m_eColor = svgplot::BLUE;
-			    cLine_Parameters_Max.m_eColor = svgplot::RED;
-			    
-			    unsigned int uiX_Axis = cPlot.Set_X_Axis_Parameters( cX_Axis);
-			    unsigned int uiY_Axis = cPlot.Set_Y_Axis_Parameters( cY_Axis);
-			    cPlot.Set_Plot_Filename(lpszPlotName);
-			    cPlot_Parameters.m_uiNum_Columns = 1;
-			    cPlot_Parameters.m_uiNum_Rows = 1;
-			    cPlot_Parameters.m_dWidth_Inches = 11.0;
-			    cPlot_Parameters.m_dHeight_Inches = 8.5;
-			    unsigned int uiPlot = cPlot.Set_Plot_Data(vData,cLine_Parameters,uiX_Axis,uiY_Axis);
-			    if (bShow_Y_Extents)
-			    {
-    			    unsigned int uiPlotMax = cPlot.Set_Plot_Data(vDataMin,cLine_Parameters_Min,uiX_Axis,uiY_Axis);
-    			    unsigned int uiPlotMin = cPlot.Set_Plot_Data(vDataMax,cLine_Parameters_Max,uiX_Axis,uiY_Axis);
-			    }
-			    double dText_Size_Pix = dTime_Size * 10;
-			    double dText_Size_X = dText_Size_Pix * dX_Point_Size;
-			    
-			    cPlot.Set_Text_Data(dX_max - dText_Size_X, 0.1 * dY_max, szTime.str().c_str(), cLine_Parameters, cText_Parameters, uiX_Axis, uiY_Axis);
-			    cPlot.Plot(cPlot_Parameters);
-            }
-		}
-
-/*		for (std::map<double,std::string>::iterator cI = szPlot_List.begin(); cI != szPlot_List.end(); cI++)
-		{
-			std::ostringstream szAnimate_Command;
-			szAnimate_Command << "magick convert -background white -flatten ";
-			szAnimate_Command << cI->second;
-			szAnimate_Command << " ";
-			szAnimate_Command << cI->second;
-			szAnimate_Command << ".png";
-			system(szAnimate_Command.str().c_str());
-		}*/
-        if (bMovie && szPlot_List.size() > 1)
+// Adds the data of a checkpoint file to the samples.
+static void Sample_File(XFLASH_File & i_cFile, const std::string & i_sFilename,
+                        const Plot_Options & i_cOptions, const Data_Limits & i_cLimits,
+                        unsigned int i_uiX_Idx, unsigned int i_uiY_Idx, Sample_Map & io_mapSamples)
+{
+    const double dPixel_Size = i_cLimits.X_Pixel_Size();
+    For_Each_Selected_Cell(i_cFile, i_sFilename, i_cOptions, i_uiX_Idx, i_uiY_Idx, "Block",
+        [&](const Cell & i_cCell)
         {
-		    std::ostringstream szAnimate_Command;
-		    std::ostringstream szOutput_Path;
-		    szAnimate_Command << "magick -delay " << uiMovie_Frame_Delay;
-		    for (std::map<double,std::string>::iterator cI = szPlot_List.begin(); cI != szPlot_List.end(); cI++)
-		    {
-			    szAnimate_Command << " ";
-			    szAnimate_Command << cI->second;
-		    }
-		    szOutput_Path << sFilename.str() << "_" << (sVarX.empty() ? "x" : sVarX) << "_" << sVarY << "_" << uiMin_File_Process << "_" << uiMax_File_Process << ".mp4";
-		    szAnimate_Command << " " << szOutput_Path.str();
-		    printf("Generating movie.\n");
-		    system(szAnimate_Command.str().c_str());
-		    printf("Movie output as %s\n",szOutput_Path.str().c_str());
-            // delete tmp files		    
-		    for (std::map<double,std::string>::iterator cI = szPlot_List.begin(); cI != szPlot_List.end(); cI++)
-            {
-                if (cI->second.find(sTempPath)	!= std::string::npos)
-                {	    
-		            fs::path file_path = cI->second;
-                    std::error_code ec; // Prevents exceptions on permission errors
+            const size_t nPixel = static_cast<size_t>((i_cCell.cX.dCenter - i_cLimits.dX_Min) / dPixel_Size);
+            io_mapSamples[nPixel].Add(i_cCell.dY_Value);
+        });
+}
 
-                    if (fs::remove(file_path, ec)) {
-                        //std::cout << "File deleted successfully.\n";
-                    } else if (ec) {
-                        std::cerr << "Error deleting file: " << ec.message() << '\n';
-                    } else {
-                        std::cout << "File did not exist.\n";
-                    }
-                }
-            }
+// Writes an SVG of the samples to i_sPlot_Path.
+static void Write_Plot(const std::string & i_sPlot_Path, const std::string & i_sTime,
+                       const Plot_Options & i_cOptions, const Data_Limits & i_cLimits,
+                       const Sample_Map & i_mapSamples)
+{
+    const double dPixel_Size = i_cLimits.X_Pixel_Size();
 
-        }
-        else if (bMovie && szPlot_List.size() <= 1)
+    // Convert the samples to curves
+    std::vector<svgplot::svg_pair> vAverage;
+    std::vector<svgplot::svg_pair> vMax;
+    std::vector<svgplot::svg_pair> vMin;
+    for (const auto & cSample : i_mapSamples)
+    {
+        const double dX = dPixel_Size * cSample.first + i_cLimits.dX_Min;
+        vAverage.push_back(svgplot::svg_pair(dX, cSample.second.Get_Average()));
+        vMax.push_back(svgplot::svg_pair(dX, cSample.second.dMax));
+        vMin.push_back(svgplot::svg_pair(dX, cSample.second.dMin));
+    }
+
+    svgplot::data cPlot;
+    cPlot.Set_Plot_Filename(i_sPlot_Path.c_str());
+
+    // Axes
+    svgplot::axis_parameters cX_Axis;
+    cX_Axis.Set_Title(i_cOptions.sX_Title.c_str());
+    cX_Axis.m_bLog = i_cOptions.bX_Axis_Log;
+    cX_Axis.m_dLower_Limit = i_cLimits.dX_Min;
+    cX_Axis.m_dUpper_Limit = i_cLimits.dX_Max;
+    const unsigned int uiX_Axis = cPlot.Set_X_Axis_Parameters(cX_Axis);
+
+    svgplot::axis_parameters cY_Axis;
+    cY_Axis.Set_Title(i_cOptions.sY_Title.c_str());
+    cY_Axis.m_bLog = i_cOptions.bY_Axis_Log;
+    cY_Axis.m_dLower_Limit = i_cLimits.dY_Min;
+    cY_Axis.m_dUpper_Limit = i_cLimits.dY_Max;
+    const unsigned int uiY_Axis = cPlot.Set_Y_Axis_Parameters(cY_Axis);
+
+    // Curves
+    svgplot::line_parameters cLine_Average;
+    cPlot.Set_Plot_Data(vAverage, cLine_Average, uiX_Axis, uiY_Axis);
+    if (i_cOptions.bShow_Y_Extents)
+    {
+        svgplot::line_parameters cLine_Min;
+        svgplot::line_parameters cLine_Max;
+        cLine_Min.m_eColor = svgplot::BLUE;
+        cLine_Max.m_eColor = svgplot::RED;
+        cPlot.Set_Plot_Data(vMin, cLine_Min, uiX_Axis, uiY_Axis);
+        cPlot.Set_Plot_Data(vMax, cLine_Max, uiX_Axis, uiY_Axis);
+    }
+
+    // Time label, placed so that it ends at the right edge of the plot
+    svgplot::text_parameters cText_Parameters;
+    cText_Parameters.m_iFont_Size = 16;
+    const double dLabel_Width = i_sTime.size() * LABEL_CHAR_WIDTH_PIXELS * dPixel_Size;
+    cPlot.Set_Text_Data(i_cLimits.dX_Max - dLabel_Width, 0.1 * i_cLimits.dY_Max, i_sTime.c_str(),
+                        cLine_Average, cText_Parameters, uiX_Axis, uiY_Axis);
+
+    // A single plot on a landscape letter-size page
+    svgplot::page_parameters cPage;
+    cPage.m_uiNum_Columns = 1;
+    cPage.m_uiNum_Rows = 1;
+    cPage.m_dWidth_Inches = 11.0;
+    cPage.m_dHeight_Inches = 8.5;
+    cPlot.Plot(cPage);
+}
+
+// Returns the system's directory for temporary files.
+static std::string Get_Temp_Path()
+{
+    std::error_code ec;
+    const fs::path cTemp_Dir = fs::temp_directory_path(ec);
+    return ec ? std::string("/tmp") : cTemp_Dir.string();
+}
+
+// Chooses where to write a plot. SVGs that the user asked for go to the current
+// directory; those that are only needed as movie frames are temporary files.
+static std::string Get_Plot_Path(int i_iFile_Num, const std::string & i_sFilename,
+                                 const Plot_Options & i_cOptions, const std::string & i_sTemp_Path,
+                                 size_t i_nFrame)
+{
+    if (i_cOptions.Is_SVG_File(i_iFile_Num))
+        return "./" + i_sFilename + "_" + i_cOptions.X_Name() + "_" + i_cOptions.sVarY + ".svg";
+
+    char lpszFrame[32];
+    snprintf(lpszFrame, sizeof(lpszFrame), "%06zu", i_nFrame);
+    return i_sTemp_Path + "/" + lpszFrame + ".svg";
+}
+
+// Plots every file. Returns the paths of the SVGs, ordered by simulation time.
+static Plot_Map Plot_Files(const File_Map & i_mapFiles, const Plot_Options & i_cOptions,
+                           const Data_Limits & i_cLimits, const std::string & i_sTemp_Path)
+{
+    Plot_Map mapPlots;
+
+    for (const auto & cEntry : i_mapFiles)
+    {
+        Sample_Map mapSamples;
+
+        const int iFile_Num = cEntry.first;
+        const std::string & sFilename = cEntry.second;
+
+        XFLASH_File cFile;
+        cFile.Open(sFilename.c_str());
+        printf("Opened file %s. Time for file is %.1f s\n", sFilename.c_str(), cFile.m_dTime);
+
+        if (i_cOptions.bDebug)
         {
-            std::cerr << "Did not generate movie: one or zero checkpoint files. Try --svg --svg-all insetead." << std::endl;
-            iError = 4;
+            printf("Finding x: %s\n", i_cOptions.X_Name().c_str());
+            printf("Finding y: %s\n", i_cOptions.sVarY.c_str());
         }
-/*		for (std::map<double,std::string>::iterator cI = szPlot_List.begin(); cI != szPlot_List.end(); cI++)
-		{
-			std::ostringstream szRemove_Command;
-			std::ostringstream szRemove2_Command;
-			szRemove_Command << "rm ";
-			szRemove2_Command << "rm ";
-			szRemove_Command << cI->second;
-			szRemove2_Command << cI->second;
-			szRemove2_Command << ".png";
-			system(szRemove_Command.str().c_str());
-			system(szRemove2_Command.str().c_str());
-		}*/
-	}
+        unsigned int uiX_Idx, uiY_Idx;
+        if (!Find_Plot_Variables(cFile, sFilename, i_cOptions, uiX_Idx, uiY_Idx))
+            continue; // cannot happen: Find_Data_Limits has already checked this
 
-	return iError;
+        Sample_File(cFile, sFilename, i_cOptions, i_cLimits, uiX_Idx, uiY_Idx, mapSamples);
+
+        if (i_cOptions.bDebug)
+            printf("limits (x, y): %f %f %f %f\n", i_cLimits.dX_Min, i_cLimits.dX_Max, i_cLimits.dY_Min, i_cLimits.dY_Max);
+
+        const std::string sPlot_Path = Get_Plot_Path(iFile_Num, sFilename, i_cOptions, i_sTemp_Path, mapPlots.size());
+        const std::string sTime = Format_Time(cFile.m_dTime, i_cLimits.dTime_Max, i_mapFiles.size());
+        Write_Plot(sPlot_Path, sTime, i_cOptions, i_cLimits, mapSamples);
+
+        mapPlots.insert(std::make_pair((double)cFile.m_dTime, sPlot_Path));
+    }
+    return mapPlots;
+}
+
+
+// ----------------------------------------------------------------------------
+// Movie
+// ----------------------------------------------------------------------------
+
+// Combines the plots into an MP4 named after the range of files it covers.
+static void Generate_Movie(const Plot_Map & i_mapPlots, const File_Map & i_mapFiles,
+                           const Plot_Options & i_cOptions)
+{
+    // First and last file number in the movie
+    unsigned int uiFirst = std::numeric_limits<unsigned int>::max();
+    unsigned int uiLast = 0;
+    for (const auto & cEntry : i_mapFiles)
+    {
+        if (i_cOptions.Is_Movie_File(cEntry.first))
+        {
+            uiFirst = std::min(uiFirst, (unsigned int)cEntry.first);
+            uiLast = std::max(uiLast, (unsigned int)cEntry.first);
+        }
+    }
+
+    std::ostringstream szOutput_Path;
+    szOutput_Path << i_cOptions.sPrefix << CHECKPOINT_TAG << "_" << i_cOptions.X_Name() << "_" << i_cOptions.sVarY
+                  << "_" << uiFirst << "_" << uiLast << ".mp4";
+
+    // NOTE: filenames are passed to the shell unquoted, so a prefix or variable
+    // name that contains spaces or shell characters will not work.
+    std::ostringstream szCommand;
+    szCommand << "magick -delay " << i_cOptions.uiMovie_Frame_Delay;
+    for (const auto & cPlot : i_mapPlots)
+        szCommand << " " << cPlot.second;
+    szCommand << " " << szOutput_Path.str();
+
+    printf("Generating movie.\n");
+    fflush(stdout); // keep our output ahead of any output from magick
+    // NOTE: the result is not checked, so success is reported even if magick fails.
+    system(szCommand.str().c_str());
+    printf("Movie output as %s\n", szOutput_Path.str().c_str());
+}
+
+// Deletes the plots that were written to the temporary directory.
+static void Delete_Temp_Plots(const Plot_Map & i_mapPlots, const std::string & i_sTemp_Path)
+{
+    for (const auto & cPlot : i_mapPlots)
+    {
+        if (cPlot.second.find(i_sTemp_Path) == std::string::npos)
+            continue; // an SVG that the user asked for
+
+        std::error_code ec;
+        if (!fs::remove(cPlot.second, ec))
+        {
+            if (ec)
+                std::cerr << "Error deleting file: " << ec.message() << '\n';
+            else
+                std::cout << "File did not exist.\n";
+        }
+    }
+}
+
+
+// ----------------------------------------------------------------------------
+
+int main(int i_iArg_Count, const char * i_lpszArg_Values[])
+{
+    Plot_Options cOptions;
+    const int iOption_Error = Read_Options(i_iArg_Count, i_lpszArg_Values, cOptions);
+    if (iOption_Error != 0)
+    {
+        Print_Usage(i_lpszArg_Values[0]);
+        return iOption_Error;
+    }
+
+    printf("filename %s%s\n", cOptions.sPrefix.c_str(), CHECKPOINT_TAG);
+    const File_Map mapFiles = Find_Checkpoint_Files(cOptions);
+
+    // First pass: find axis limits that suit all files
+    Data_Limits cLimits;
+    if (!Find_Data_Limits(mapFiles, cOptions, cLimits))
+        return 6;
+    Pad_Limits(cLimits);
+
+    // Second pass: plot each file
+    const std::string sTemp_Path = Get_Temp_Path();
+    const Plot_Map mapPlots = Plot_Files(mapFiles, cOptions, cLimits, sTemp_Path);
+
+    if (cOptions.bMovie)
+    {
+        if (mapPlots.size() <= 1)
+        {
+            std::cerr << "Did not generate movie: one or zero checkpoint files. Try --svg --svg-all instead." << std::endl;
+            return 4;
+        }
+        Generate_Movie(mapPlots, mapFiles, cOptions);
+        Delete_Temp_Plots(mapPlots, sTemp_Path);
+    }
+
+    return 0;
 }
