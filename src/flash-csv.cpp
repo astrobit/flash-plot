@@ -1,140 +1,141 @@
-#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
-#include <math.h>
-#include <float.h>
-#include <unistd.h>
-#include <ctype.h>
+/*
+   flash-csv
+
+   Converts a 1-d FLASH checkpoint file to CSV. The output is written next to
+   the input as <hdf5-file>.csv, with one row per cell:
+
+       x, y, z, <variable 1>, <variable 2>, ...
+
+   Usage: flash-csv <hdf5-file>
+
+   Background: FLASH stores its adaptive mesh as a tree of blocks, each holding
+   a small grid of cells. Only the leaf blocks (those that have not been refined
+   further) hold the finest data for their region, so only they are exported.
+   Blocks are read one at a time, so the whole file is never held in memory.
+*/
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
 #include "xflash.h"
 
-
-/* sfocu(argc, argv)
-
-   Compares two flash checkpoint files, to decide wether or not they have
-   the same data. Does not load all the file into memory at once, so should
-   be able to deal with large datasets.
-*/
-int main(int iArgC, char ** lpszArgV)
+// Writes the column titles: the coordinates, then every variable in the file.
+static void Write_Header(FILE * fileOut, const XFLASH_File & cFile)
 {
-	XFLASH_File	cFile;
-	XFLASH_Block ** lpBlocks;
-	FILE * fileOut = NULL;
-	unsigned int uiI, iVar, i, j, k,  cellIdx;
-	unsigned int iLeafBlocks;
-	double	ddx = 0.0, ddy = 0.0, ddz = 0.0;
-	double x0 = 0.0, y0 = 0.0, z0 = 0.0;
-
-  /* Open files */
-    if (iArgC > 1)
-    {
-	    printf("Opening file %s.\n",lpszArgV[1]);
-
-	    cFile.Open(lpszArgV[1]);
-	    
-	    printf("Found %i blocks in file.\n",cFile.m_uiNum_Blocks);
-	    if (cFile.m_uiNum_Blocks > 0)
-	    {
-
-          /* Now use coordinate and size arrays to build a table translating
-             leaf block numbers from one file to the other. We also use this chance
-             to dismiss A's non-leaf blocks.
-
-             No need for fancy algorithms since the mapping is close to the identity?
-          */
-	        if (cFile.m_uiBlock_Dimensions[1] > 1 || cFile.m_uiBlock_Dimensions[2] > 1)
-	        {
-		        printf("Error: dataset is not 1-d.  Exiting.\n");
-		        return 0;
-	        }
-	        // Count leaf blocks
-	        iLeafBlocks = 0;
-	        for(uiI = 0; uiI < cFile.m_uiNum_Blocks; uiI++)
-	        {
-		        if (cFile.m_lpeBlock_Node_Type[uiI] == FR_LEAF_NODE)
-			        iLeafBlocks++;
-	        }
-
-	        // Allocate block pointers for variables
-	        lpBlocks = new XFLASH_Block * [cFile.m_uiNum_Vars];
-            char lpszOut_Filename[256];
-            strcpy(lpszOut_Filename,lpszArgV[1]);
-            strcat(lpszOut_Filename,".csv");
-        	fileOut = fopen(lpszOut_Filename,"wt");
-
-	        // Output header line	
-	        fprintf(fileOut,"x, y, z");
-		        // Variable names
-	        for(iVar = 0; iVar < cFile.m_uiNum_Vars; iVar++)
-	        {
-		        fprintf(fileOut,", %s",cFile.m_lpszVar_Names[iVar]);
-	        }
-	        fprintf(fileOut,"\n");
-
-	        // Finally, output the data, in block order
-	        for(uiI = 0; uiI < cFile.m_uiNum_Blocks; uiI++)
-	        {
-		        if (cFile.m_lpeBlock_Node_Type[uiI] == FR_LEAF_NODE)
-		        {
-			        int iOffset = 2 * cFile.m_uiNum_Dimensions * uiI;
-        //			for (d = 0; d < 2 * cFile.m_uiNum_Dimensions; d++)
-        //			{
-        //				printf("m_lpdBlock_Bounding_Box[%i] %.2e\n",d,cFile.m_lpdBlock_Bounding_Box[iOffset + d]);
-        //			}
-			        // compute the cell 
-			        ddx = (cFile.m_lpdBlock_Bounding_Box[iOffset + 1] - cFile.m_lpdBlock_Bounding_Box[iOffset + 0]);
-			        if (cFile.m_uiNum_Dimensions >= 2)
-				        ddy = cFile.m_lpdBlock_Bounding_Box[iOffset + 3] - cFile.m_lpdBlock_Bounding_Box[iOffset + 2];
-			        if (cFile.m_uiNum_Dimensions >= 3)
-				        ddz = cFile.m_lpdBlock_Bounding_Box[iOffset + 5] - cFile.m_lpdBlock_Bounding_Box[iOffset + 4];
-        //			printf("%.2e\t%.2e\t%.2e\n",ddx,ddy,ddz);
-
-			        for(iVar = 0; iVar < cFile.m_uiNum_Vars; iVar++)
-			        {
-				        lpBlocks[iVar] = cFile.GetBlock(iVar, uiI);
-        //				printf("Got block %i of %i\n",ivar,cFile.nvar);
-        //				cellCount = blA[ivar]->size[0] * blA[ivar]->size[1] * blA[ivar]->size[2];
-			        }
-                    x0 = cFile.m_lpdBlock_Bounding_Box[iOffset + 0];
-			        if (cFile.m_uiNum_Dimensions >= 2)
-	                    y0 = cFile.m_lpdBlock_Bounding_Box[iOffset + 2];
-			        if (cFile.m_uiNum_Dimensions >= 3)
-	                    z0 = cFile.m_lpdBlock_Bounding_Box[iOffset + 4];
-			        ddx /= (double)lpBlocks[0]->m_uiSize[0];
-			        ddy /= (double)lpBlocks[0]->m_uiSize[1];
-			        ddz /= (double)lpBlocks[0]->m_uiSize[2];
-        //			printf("%.2e\t%.2e\t%.2e\n",ddx,ddy,ddz);
-
-			        // Parse through the data and output it to file
-			        for (i = 0; i < lpBlocks[0]->m_uiSize[0]; i++)
-				        for (j = 0; j < lpBlocks[0]->m_uiSize[1]; j++)
-					        for (k = 0; k < lpBlocks[0]->m_uiSize[2]; k++)
-					        {
-						        cellIdx = i + j * lpBlocks[0]->m_uiSize[0] + k * lpBlocks[0]->m_uiSize[0]  * lpBlocks[0]->m_uiSize[1];
-			        
-        //						printf("%.2e\t%.2e\t%.2e\n",(i + 0.5) * ddx + x0, (j * 0.5) * ddy + y0, (k * 0.5) * ddz + z0);
-						        fprintf(fileOut,"%.17e, %.17e, %.17e",(i + 0.5) * ddx + x0, (j * 0.5) * ddy + y0, (k * 0.5) * ddz + z0);
-						        for(iVar = 0; iVar < cFile.m_uiNum_Vars; iVar++)
-						        {
-						        /*this is where the acutal grid data is read*/
-							        fprintf(fileOut,", %.17e",lpBlocks[iVar]->m_lpdData[cellIdx]);
-						        }
-						        fprintf(fileOut,"\n");
-					        }
-
-			        for(iVar = 0; iVar < cFile.m_uiNum_Vars; iVar++)
-				        cFile.ReleaseBlock(lpBlocks[iVar]);
-		        }
-	        }
-	        delete [] lpBlocks;
-    	    cFile.Close();
-        }
-	        /* Cleanup */
-    }
-    else
-    {
-        printf("Usage: %s <hdf5-file>\n",lpszArgV[0]);
-        printf("Reads <hdf5-file> and outputs <hdf5-file>.csv with the data in human readable form.\n");
-    }
-	return 0;
+    fprintf(fileOut, "x, y, z");
+    for (unsigned int uiVar = 0; uiVar < cFile.m_uiNum_Vars; uiVar++)
+        fprintf(fileOut, ", %s", cFile.m_lpszVar_Names[uiVar]);
+    fprintf(fileOut, "\n");
 }
 
+// Writes one row for each cell of the given block.
+static void Write_Block(FILE * fileOut, XFLASH_File & cFile, unsigned int uiBlock)
+{
+    // Load this block's data for every variable; lpBlocks is indexed by variable.
+    std::vector<XFLASH_Block *> lpBlocks(cFile.m_uiNum_Vars);
+    for (unsigned int uiVar = 0; uiVar < cFile.m_uiNum_Vars; uiVar++)
+        lpBlocks[uiVar] = cFile.GetBlock(uiVar, uiBlock);
+
+    // All variables share the same grid, so take the cell counts from the first.
+    const unsigned int uiNum_X = lpBlocks[0]->m_uiSize[0];
+    const unsigned int uiNum_Y = lpBlocks[0]->m_uiSize[1];
+    const unsigned int uiNum_Z = lpBlocks[0]->m_uiSize[2];
+
+    // The bounding box array holds a (lower, upper) pair per dimension per block.
+    // Dimensions that are not in the file keep an origin and cell size of 0.
+    const unsigned int uiOffset = 2 * cFile.m_uiNum_Dimensions * uiBlock;
+    const auto * lpdBox = cFile.m_lpdBlock_Bounding_Box + uiOffset;
+
+    double x0 = 0.0, y0 = 0.0, z0 = 0.0;    // lower corner of the block
+    double ddx = 0.0, ddy = 0.0, ddz = 0.0; // size of a single cell
+
+    x0 = lpdBox[0];
+    ddx = (lpdBox[1] - lpdBox[0]) / (double)uiNum_X;
+    if (cFile.m_uiNum_Dimensions >= 2)
+    {
+        y0 = lpdBox[2];
+        ddy = (lpdBox[3] - lpdBox[2]) / (double)uiNum_Y;
+    }
+    if (cFile.m_uiNum_Dimensions >= 3)
+    {
+        z0 = lpdBox[4];
+        ddz = (lpdBox[5] - lpdBox[4]) / (double)uiNum_Z;
+    }
+
+    // main() only accepts 1-d data, so the y and z loops currently run once.
+    for (unsigned int i = 0; i < uiNum_X; i++)
+    {
+        for (unsigned int j = 0; j < uiNum_Y; j++)
+        {
+            for (unsigned int k = 0; k < uiNum_Z; k++)
+            {
+                // Cell data is stored with x varying fastest, then y, then z.
+                const unsigned int uiCell = i + j * uiNum_X + k * uiNum_X * uiNum_Y;
+
+                fprintf(fileOut, "%.17e, %.17e, %.17e",
+                        (i + 0.5) * ddx + x0,
+                        (j * 0.5) * ddy + y0,
+                        (k * 0.5) * ddz + z0);
+
+                for (unsigned int uiVar = 0; uiVar < cFile.m_uiNum_Vars; uiVar++)
+                    fprintf(fileOut, ", %.17e", lpBlocks[uiVar]->m_lpdData[uiCell]);
+                fprintf(fileOut, "\n");
+            }
+        }
+    }
+
+    for (XFLASH_Block * lpBlock : lpBlocks)
+        cFile.ReleaseBlock(lpBlock);
+}
+
+int main(int iArgC, char ** lpszArgV)
+{
+    if (iArgC <= 1)
+    {
+        printf("Usage: %s <hdf5-file>\n", lpszArgV[0]);
+        printf("Reads <hdf5-file> and outputs <hdf5-file>.csv with the data in human readable form.\n");
+        return 0;
+    }
+
+    const std::string sIn_Filename = lpszArgV[1];
+    const std::string sOut_Filename = sIn_Filename + ".csv";
+
+    printf("Opening file %s.\n", sIn_Filename.c_str());
+
+    XFLASH_File cFile;
+    cFile.Open(sIn_Filename.c_str());
+
+    printf("Found %u blocks in file.\n", (unsigned int)cFile.m_uiNum_Blocks);
+    if (cFile.m_uiNum_Blocks == 0)
+        return 0;
+
+    // A 1-d dataset has blocks that are only one cell wide in y and z.
+    if (cFile.m_uiBlock_Dimensions[1] > 1 || cFile.m_uiBlock_Dimensions[2] > 1)
+    {
+        printf("Error: dataset is not 1-d.  Exiting.\n");
+        return 0; // NOTE: reports success to the shell despite the error
+    }
+
+    FILE * fileOut = fopen(sOut_Filename.c_str(), "wt");
+    if (fileOut == nullptr)
+    {
+        fprintf(stderr, "Error: could not open %s for writing.\n", sOut_Filename.c_str());
+        cFile.Close();
+        return 1;
+    }
+
+    Write_Header(fileOut, cFile);
+
+    // Rows appear in the order the blocks are stored in the file.
+    for (unsigned int uiBlock = 0; uiBlock < cFile.m_uiNum_Blocks; uiBlock++)
+    {
+        if (cFile.m_lpeBlock_Node_Type[uiBlock] == FR_LEAF_NODE)
+            Write_Block(fileOut, cFile, uiBlock);
+    }
+
+    fclose(fileOut);
+    cFile.Close();
+    return 0;
+}
